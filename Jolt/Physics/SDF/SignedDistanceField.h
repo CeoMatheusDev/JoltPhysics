@@ -76,6 +76,10 @@ public:
 	float					GetCellSize() const								{ return mCellSize; }
 	Vec3					GetDimensions() const							{ return Vec3(float(mDims[0]), float(mDims[1]), float(mDims[2])); }
 	const Array<float> &	GetValues() const								{ return mValues; }
+	/// Stored value at a grid node (dense mode: exact node value; band mode:
+	/// band value when the node is in a stored block, coarse-field value
+/// otherwise - consistent with Sample()).
+	float					GetNodeValue(uint inX, uint inY, uint inZ) const { return mValues[Index(inX, inY, inZ)]; }
 	Array<float> &			GetValues()										{ return mValues; }
 	size_t					GetMemoryBytes() const						{ return mValues.size() * sizeof(float); }
 

@@ -12,6 +12,9 @@
 #include <Jolt/Physics/Particles/ParticleBodyCoupler.h>
 #include <Jolt/Physics/Collision/Shape/SDFShape.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/PlaneShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Body/BodyLockInterface.h>
 #include <Jolt/Physics/Body/MotionProperties.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
@@ -730,6 +733,158 @@ TEST_SUITE("SDFShapeTests")
 		CHECK_APPROX_EQUAL(restored.Sample(Vec3::sZero()), -2.0f, 0.12f);
 		CHECK_APPROX_EQUAL(restored.Sample(Vec3(3, 0, 0)), 1.0f, 0.12f);
 	}
+	TEST_CASE("TestCompoundVsSDF")
+	{
+		RefConst<Shape> sdfShape = sMakeSDFSphereShape(); // unit sphere at origin
+		// L-shaped compound: box A overlaps the SDF sphere along +X, box B along +Y.
+		StaticCompoundShapeSettings compoundSettings;
+		compoundSettings.AddShape(Vec3(1.2f, 0, 0), Quat::sIdentity(), new BoxShapeSettings(Vec3(0.5f, 0.5f, 0.5f)));
+		compoundSettings.AddShape(Vec3(0, 1.25f, 0), Quat::sIdentity(), new BoxShapeSettings(Vec3(0.5f, 0.5f, 0.5f)));
+		compoundSettings.SetEmbedded();
+		RefConst<Shape> compound = compoundSettings.Create().Get();
+		CHECK(compound != nullptr);
+		if (compound == nullptr)
+			return;
+
+		// Compound COM is at the centroid of the sub shapes; translate by it so
+		// the authored sub-shape positions coincide with world coordinates.
+		Mat44 compoundTransform = Mat44::sTranslation(compound->GetCenterOfMass());
+		CollideShapeSettings settings;
+		AllHitCollisionCollector<CollideShapeCollector> collector;
+		CollisionDispatch::sCollideShapeVsShape(compound, sdfShape, Vec3::sOne(), Vec3::sOne(), compoundTransform, Mat44::sIdentity(), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector);
+		CHECK(!collector.mHits.empty());
+		float deepest = 0.0f;
+		for (const CollideShapeResult &hit : collector.mHits)
+			deepest = std::max(deepest, hit.mPenetrationDepth);
+		CHECK_APPROX_EQUAL(deepest, 0.3f, 0.1f); // box A face at x=0.7 vs unit sphere
+
+		// Reversed operand order (SDF as shape 1) must also produce contacts.
+		AllHitCollisionCollector<CollideShapeCollector> collector2;
+		CollisionDispatch::sCollideShapeVsShape(sdfShape, compound, Vec3::sOne(), Vec3::sOne(), Mat44::sIdentity(), compoundTransform, SubShapeIDCreator(), SubShapeIDCreator(), settings, collector2);
+		CHECK(!collector2.mHits.empty());
+
+		// Separated compound: no hits.
+		AllHitCollisionCollector<CollideShapeCollector> collector3;
+		CollisionDispatch::sCollideShapeVsShape(compound, sdfShape, Vec3::sOne(), Vec3::sOne(), Mat44::sTranslation(Vec3(5, 0, 0) + compound->GetCenterOfMass()), Mat44::sIdentity(), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector3);
+		CHECK(collector3.mHits.empty());
+	}
+
+	TEST_CASE("TestMeshVsSDF")
+	{
+		RefConst<Shape> sdfShape = sMakeSDFSphereShape(); // unit sphere at origin
+		// Cube mesh (half extent 0.5) from 12 triangles.
+		const float h = 0.5f;
+		Float3 c[8] = { Float3(-h,-h,-h), Float3(h,-h,-h), Float3(h,h,-h), Float3(-h,h,-h),
+		                Float3(-h,-h, h), Float3(h,-h, h), Float3(h,h, h), Float3(-h,h, h) };
+		MeshShapeSettings meshSettings;
+		meshSettings.mIndexedTriangles = {
+			{ 0, 1, 2 }, { 0, 2, 3 }, { 5, 4, 7 }, { 5, 7, 6 },
+			{ 4, 0, 3 }, { 4, 3, 7 }, { 1, 5, 6 }, { 1, 6, 2 },
+			{ 3, 2, 6 }, { 3, 6, 7 }, { 4, 5, 1 }, { 4, 1, 0 } };
+		meshSettings.mTriangleVertices = VertexList(c, c + 8);
+		meshSettings.SetEmbedded();
+		RefConst<Shape> mesh = meshSettings.Create().Get();
+		CHECK(mesh != nullptr);
+		if (mesh == nullptr)
+			return;
+
+		// Mesh centre at x=1.05: near face plane x=0.55 penetrates the unit
+		// sphere by 0.45 at face centre.
+		CollideShapeSettings settings;
+		AllHitCollisionCollector<CollideShapeCollector> collector;
+		CollisionDispatch::sCollideShapeVsShape(mesh, sdfShape, Vec3::sOne(), Vec3::sOne(), Mat44::sTranslation(Vec3(1.05f, 0, 0)), Mat44::sIdentity(), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector);
+		CHECK(!collector.mHits.empty());
+		float deepest = 0.0f;
+		for (const CollideShapeResult &hit : collector.mHits)
+			deepest = std::max(deepest, hit.mPenetrationDepth);
+		CHECK(deepest > 0.35f);
+		CHECK(deepest < 0.55f);
+
+		// Reversed order.
+		AllHitCollisionCollector<CollideShapeCollector> collector2;
+		CollisionDispatch::sCollideShapeVsShape(sdfShape, mesh, Vec3::sOne(), Vec3::sOne(), Mat44::sIdentity(), Mat44::sTranslation(Vec3(1.05f, 0, 0)), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector2);
+		CHECK(!collector2.mHits.empty());
+
+		// Separated mesh: no hits.
+		AllHitCollisionCollector<CollideShapeCollector> collector3;
+		CollisionDispatch::sCollideShapeVsShape(mesh, sdfShape, Vec3::sOne(), Vec3::sOne(), Mat44::sTranslation(Vec3(4, 0, 0)), Mat44::sIdentity(), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector3);
+		CHECK(collector3.mHits.empty());
+	}
+
+	TEST_CASE("TestSDFVsSDF")
+	{
+		RefConst<Shape> sdfA = sMakeSDFSphereShape();
+		RefConst<Shape> sdfB = sMakeSDFSphereShape();
+		// Two unit spheres, centres 1.4 apart: overlap depth 0.6.
+		CollideShapeSettings settings;
+		AllHitCollisionCollector<CollideShapeCollector> collector;
+		CollisionDispatch::sCollideShapeVsShape(sdfA, sdfB, Vec3::sOne(), Vec3::sOne(), Mat44::sIdentity(), Mat44::sTranslation(Vec3(1.4f, 0, 0)), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector);
+		CHECK(!collector.mHits.empty());
+		float deepest = 0.0f;
+		for (const CollideShapeResult &hit : collector.mHits)
+			deepest = std::max(deepest, hit.mPenetrationDepth);
+		CHECK(deepest > 0.4f);
+		CHECK(deepest < 0.75f);
+
+		// Separated: centres 3 apart.
+		AllHitCollisionCollector<CollideShapeCollector> collector2;
+		CollisionDispatch::sCollideShapeVsShape(sdfA, sdfB, Vec3::sOne(), Vec3::sOne(), Mat44::sIdentity(), Mat44::sTranslation(Vec3(3, 0, 0)), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector2);
+		CHECK(collector2.mHits.empty());
+	}
+
+	TEST_CASE("TestPlaneVsSDF")
+	{
+		RefConst<Shape> sdfShape = sMakeSDFSphereShape(); // unit sphere
+		RefConst<Shape> plane = PlaneShapeSettings(Plane(Vec3(0, 1, 0), 0.0f), nullptr, 5.0f).Create().Get();
+		// SDF centre at y=0.8 crosses the plane (y=0) by 0.2.
+		CollideShapeSettings settings;
+		AllHitCollisionCollector<CollideShapeCollector> collector;
+		CollisionDispatch::sCollideShapeVsShape(plane, sdfShape, Vec3::sOne(), Vec3::sOne(), Mat44::sIdentity(), Mat44::sTranslation(Vec3(0, 0.8f, 0)), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector);
+		CHECK(!collector.mHits.empty());
+		float deepest = 0.0f;
+		for (const CollideShapeResult &hit : collector.mHits)
+			deepest = std::max(deepest, hit.mPenetrationDepth);
+		CHECK(deepest > 0.1f);
+		CHECK(deepest < 0.35f);
+	}
+
+	TEST_CASE("TestCompoundBodyVsSDFTerrain")
+	{
+		// Body-level integration: a dynamic two-box compound dropped onto a
+		// static SDF box terrain must settle in persistent contact.
+		PhysicsTestContext context(1.0f / 240.0f);
+		Ref<SignedDistanceField> terrain = SignedDistanceField::sCreateBox(Vec3(3, 0.5f, 3), 0.05f, 0.3f);
+		CHECK(terrain != nullptr);
+		if (terrain == nullptr)
+			return;
+		SDFShapeSettings terrainSettings(terrain);
+		terrainSettings.SetEmbedded();
+		context.CreateBody(&terrainSettings, RVec3(0, -0.5f, 0), Quat::sIdentity(), EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
+
+		StaticCompoundShapeSettings compoundSettings;
+		compoundSettings.AddShape(Vec3(-0.3f, 0, 0), Quat::sIdentity(), new BoxShapeSettings(Vec3(0.25f, 0.25f, 0.25f)));
+		compoundSettings.AddShape(Vec3(0.3f, 0, 0), Quat::sIdentity(), new BoxShapeSettings(Vec3(0.25f, 0.25f, 0.25f)));
+		compoundSettings.SetEmbedded();
+		BodyCreationSettings bodyBCS(&compoundSettings, RVec3(0, 1.5f, 0), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
+		bodyBCS.mLinearDamping = 0.05f;
+		bodyBCS.mAngularDamping = 0.5f;
+		bodyBCS.mAllowSleeping = false;
+		BodyID bodyID = context.CreateBody(bodyBCS, EActivation::Activate).GetID();
+
+		for (int step = 0; step < 720; ++step)
+			context.GetSystem()->Update(1.0f / 240.0f, 1, context.GetTempAllocator(), context.GetJobSystem());
+
+		BodyLockRead lock(context.GetSystem()->GetBodyLockInterface(), bodyID);
+		const Body &body = lock.GetBody();
+		Vec3 pos = Vec3(body.GetCenterOfMassPosition());
+		CHECK(sAllFinite(pos));
+		CHECK(pos.GetY() > 0.15f);  // resting on the terrain (top at y=0), not fallen through
+		CHECK(pos.GetY() < 0.4f);
+		const MotionProperties *mp = body.GetMotionPropertiesUnchecked();
+		if (mp != nullptr)
+			CHECK(mp->GetLinearVelocity().Length() < 0.25f); // settled
+	}
+
 }
 
 static float sBodyMass(PhysicsSystem *inSystem, BodyID inBodyID)
@@ -750,6 +905,8 @@ static BodyID sMakeBox(PhysicsTestContext &inContext, Vec3Arg inPos, Vec3Arg inH
 	settings.mAngularDamping = 0.0f;
 	settings.mAllowSleeping = false;
 	return inContext.CreateBody(settings, EActivation::Activate).GetID();
+
+
 }
 
 TEST_SUITE("ParticleBodyCouplingTests")

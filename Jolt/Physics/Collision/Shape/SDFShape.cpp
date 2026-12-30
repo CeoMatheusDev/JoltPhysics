@@ -6,6 +6,8 @@
 #include <Jolt/Physics/Collision/Shape/ConvexShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/CollisionDispatch.h>
+#include <Jolt/Physics/Collision/CollideShapeVsShapePerLeaf.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
 #include <Jolt/Physics/Collision/TransformedShape.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
@@ -308,23 +310,67 @@ namespace
 			Vec3 supWorld = inCOMConvex.GetTranslation() + inCOMConvex.Multiply3x3(inScaleConvex * supLocal);
 			return worldToField(supWorld);
 		};
-		Vec3 p = worldToField(inCOMConvex.GetTranslation());
-		float bestD = inField.Sample(p);
-		outPointField = p;
-		for (int iter = 0; iter < 32; ++iter)
+		Vec3 pCOM = worldToField(inCOMConvex.GetTranslation());
+		float bestD = inField.Sample(pCOM);
+		outPointField = pCOM;
+		// Multi-start support/gradient iteration. A single start can get stuck
+		// at a corner of a box-like shape when the (trilinear) field gradient
+		// has tiny off-axis components that flip the support point away from
+		// the deepest face centre, so evaluate diverse seeds (shape COM,
+		// support toward the SDF COM, and support along the world axes) and
+		// descend from each, keeping the best point found.
+		auto descend = [&](Vec3 p, int inIterations)
 		{
-			Vec3 g = inField.SampleGradient(p);
-			Vec3 dirWorld = sFieldDirToWorld(inCOMSDF, inScaleSDF, g);
-			Vec3 pNew = supportField(-dirWorld);
-			float dNew = inField.Sample(pNew);
-			if (dNew < bestD)
+			// Frank-Wolfe iteration with line search: move from p toward the
+			// support point in the -gradient direction, minimising the field
+			// along the segment. The segment lies inside the convex shape, and
+			// crossing between support points reaches face centres that pure
+			// support jumps (which only return extreme points) would miss.
+			for (int iter = 0; iter < inIterations; ++iter)
 			{
-				bestD = dNew;
-				outPointField = pNew;
+				Vec3 g = inField.SampleGradient(p);
+				Vec3 dirWorld = sFieldDirToWorld(inCOMSDF, inScaleSDF, g);
+				Vec3 s = supportField(-dirWorld);
+				Vec3 dir = s - p;
+				if (dir.LengthSq() < 1e-14f)
+					break;
+				float bestT = 1.0f;
+				float bestAlongD = inField.Sample(s);
+				for (float tt : { 0.5f, 0.25f, 0.75f })
+				{
+					Vec3 q = p + dir * tt;
+					float dq = inField.Sample(q);
+					if (dq < bestAlongD)
+					{
+						bestAlongD = dq;
+						bestT = tt;
+					}
+				}
+				if (bestAlongD < bestD)
+				{
+					bestD = bestAlongD;
+					outPointField = p + dir * bestT;
+				}
+				p = p + dir * bestT;
 			}
-			if ((pNew - p).LengthSq() < 1e-12f)
-				break;
-			p = pNew;
+		};
+		descend(pCOM, 16);
+		Vec3 toSDF = inCOMSDF.GetTranslation() - inCOMConvex.GetTranslation();
+		if (toSDF.LengthSq() > 1e-12f)
+		{
+			Vec3 seed = supportField(toSDF.Normalized());
+			descend(seed, 12);
+		}
+		for (Vec3 axis : { Vec3::sAxisX(), -Vec3::sAxisX(), Vec3::sAxisY(), -Vec3::sAxisY(), Vec3::sAxisZ(), -Vec3::sAxisZ() })
+		{
+			Vec3 seed = supportField(axis);
+			float dSeed = inField.Sample(seed);
+			if (dSeed < bestD)
+			{
+				bestD = dSeed;
+				outPointField = seed;
+			}
+			descend(seed, 8);
 		}
 		return bestD;
 	}
@@ -356,34 +402,137 @@ namespace
 		ioCollector.AddHit(CollideShapeResult(cp1, cp2, penetrationAxis, -d, inSubShapeIDCreator1.GetID(), inSubShapeIDCreator2.GetID(), TransformedShape::sGetBodyID(ioCollector.GetContext())));
 	}
 
-	/// Bounding-sphere contact fallback for non-convex partners.
-	void sCollideSphereApprox(const Shape *inShape1, const Shape *inShape2, [[maybe_unused]] Vec3Arg inScale1, [[maybe_unused]] Vec3Arg inScale2, Mat44Arg inCenterOfMassTransform1, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, const CollideShapeSettings &inCollideShapeSettings, CollideShapeCollector &ioCollector, [[maybe_unused]] const ShapeFilter &inShapeFilter)
+	/// No-op handler (empty shapes never collide).
+	void sCollideNothing(const Shape *inShape1, const Shape *inShape2, Vec3Arg inScale1, Vec3Arg inScale2, Mat44Arg inCenterOfMassTransform1, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, const CollideShapeSettings &inCollideShapeSettings, CollideShapeCollector &ioCollector, const ShapeFilter &inShapeFilter)
 	{
-		Vec3 c1 = inCenterOfMassTransform1.GetTranslation();
-		Vec3 c2 = inCenterOfMassTransform2.GetTranslation();
-		auto boundsRadius = [](const Shape *inShape, Vec3Arg inScale) {
-			AABox b = inShape->GetLocalBounds();
-			float r = b.GetExtent().Length();
-			float s = std::max({ std::fabs(inScale.GetX()), std::fabs(inScale.GetY()), std::fabs(inScale.GetZ()) });
-			return r * s;
-		};
-		float r1 = boundsRadius(inShape1, inScale1);
-		float r2 = boundsRadius(inShape2, inScale2);
-		Vec3 delta = c2 - c1;
-		float dist = delta.Length();
-		float depth = (r1 + r2) - dist;
-		if (depth < -inCollideShapeSettings.mMaxSeparationDistance)
+	}
+
+	/// Compound/decorated vs SDF: decompose into leaf shapes with Jolt's
+	/// generic CollideShapeVsShapePerLeaf and dispatch each leaf pair through
+	/// the CollisionDispatcher (convex leaves take the exact support-based
+	/// path, mesh leaves the triangle path below). Materials and sub-shape
+	/// IDs are preserved exactly by the creators.
+	void sCollideNonConvexVsSDF(const Shape *inShape1, const Shape *inShape2, Vec3Arg inScale1, Vec3Arg inScale2, Mat44Arg inCenterOfMassTransform1, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, const CollideShapeSettings &inCollideShapeSettings, CollideShapeCollector &ioCollector, const ShapeFilter &inShapeFilter)
+	{
+		CollideShapeVsShapePerLeaf<ClosestHitCollisionCollector<CollideShapeCollector>>(inShape1, inShape2, inScale1, inScale2, inCenterOfMassTransform1, inCenterOfMassTransform2, inSubShapeIDCreator1, inSubShapeIDCreator2, inCollideShapeSettings, ioCollector, inShapeFilter);
+	}
+
+	/// Triangle-soup shapes (Mesh, HeightField, SoftBody, Plane and user
+	/// non-convex shapes) vs SDF: iterate the shape's world-space triangles
+	/// overlapping the SDF bounds (Shape::GetTriangles*) and emit a contact
+	/// per surface sample point inside the field. Sampling density follows
+	/// the field cell size (edges subdivided to <= 2 cells, capped).
+	/// Note: contacts carry the whole-shape sub-shape ID of shape 1, so
+	/// per-triangle materials of a MeshShape are approximated by the
+	/// material of its first triangle in SDF contacts (use convex compound
+	/// pieces for exact per-piece materials).
+	void sCollideTrianglesVsSDF(const Shape *inShape1, const Shape *inShape2, Vec3Arg inScale1, Vec3Arg inScale2, Mat44Arg inCenterOfMassTransform1, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, const CollideShapeSettings &inCollideShapeSettings, CollideShapeCollector &ioCollector, const ShapeFilter &inShapeFilter)
+	{
+		JPH_ASSERT(inShape2->GetSubType() == EShapeSubType::User1);
+		const SDFShape *sdfShape = static_cast<const SDFShape *>(inShape2);
+		const SignedDistanceField *field = sdfShape->GetField();
+		if (!field || !field->IsValid())
 			return;
-		Vec3 axis = dist > 1e-12f ? delta / dist : Vec3::sAxisY(); // move shape2 along +axis
-		Vec3 cp1 = c1 + axis * r1;
-		Vec3 cp2 = c2 - axis * r2;
-		if (depth < 0.0f)
+		if (!inShapeFilter.ShouldCollide(inShape1, inSubShapeIDCreator1.GetID()))
+			return;
+
+		const float maxSep = inCollideShapeSettings.mMaxSeparationDistance;
+		AABox queryBox = inShape2->GetWorldSpaceBounds(inCenterOfMassTransform2, inScale2);
+		queryBox.ExpandBy(Vec3::sReplicate(maxSep));
+
+		Mat44 invCOM2 = inCenterOfMassTransform2.InversedRotationTranslation();
+		const float cell = std::max(field->GetCellSize(), 1e-6f);
+		const float sampleStep = 2.0f * cell;
+		const BodyID bodyID = TransformedShape::sGetBodyID(ioCollector.GetContext());
+
+		Shape::GetTrianglesContext ctx;
+		inShape1->GetTrianglesStart(ctx, queryBox, inCenterOfMassTransform1.GetTranslation(), inCenterOfMassTransform1.GetQuaternion(), inScale1);
+		Float3 triangles[3 * Shape::cGetTrianglesMinTrianglesRequested];
+		while (int numTriangles = inShape1->GetTrianglesNext(ctx, Shape::cGetTrianglesMinTrianglesRequested, triangles))
 		{
-			// Separated: closest points on the axis
-			cp1 = c1 + axis * r1;
-			cp2 = c2 - axis * r2;
+			for (int t = 0; t < numTriangles; ++t)
+			{
+				Vec3 f0 = sWorldToField(inCenterOfMassTransform2, inScale2, sdfShape->GetCenterOfMass(), Vec3(triangles[3 * t].x, triangles[3 * t].y, triangles[3 * t].z), invCOM2);
+				Vec3 f1 = sWorldToField(inCenterOfMassTransform2, inScale2, sdfShape->GetCenterOfMass(), Vec3(triangles[3 * t + 1].x, triangles[3 * t + 1].y, triangles[3 * t + 1].z), invCOM2);
+				Vec3 f2 = sWorldToField(inCenterOfMassTransform2, inScale2, sdfShape->GetCenterOfMass(), Vec3(triangles[3 * t + 2].x, triangles[3 * t + 2].y, triangles[3 * t + 2].z), invCOM2);
+				float maxEdge = std::max({ (f1 - f0).Length(), (f2 - f1).Length(), (f0 - f2).Length() });
+				int subdiv = int(std::ceil(maxEdge / sampleStep));
+				subdiv = Clamp(subdiv, 1, 12);
+				for (int i = 0; i <= subdiv; ++i)
+				{
+					for (int j = 0; j <= subdiv - i; ++j)
+					{
+						int k = subdiv - i - j;
+						Vec3 p = (f0 * float(i) + f1 * float(j) + f2 * float(k)) / float(subdiv);
+						float d = field->Sample(p);
+						if (d > maxSep)
+							continue;
+						Vec3 grad = field->SampleGradient(p);
+						Vec3 normalWorld = sFieldDirToWorld(inCenterOfMassTransform2, inScale2, grad); // from SDF toward shape1
+						Vec3 cp1 = sFieldToWorld(inCenterOfMassTransform2, inScale2, sdfShape->GetCenterOfMass(), p);
+						Vec3 cp2 = sFieldToWorld(inCenterOfMassTransform2, inScale2, sdfShape->GetCenterOfMass(), p - grad * d);
+						ioCollector.AddHit(CollideShapeResult(cp1, cp2, -normalWorld, -d, inSubShapeIDCreator1.GetID(), inSubShapeIDCreator2.GetID(), bodyID));
+						if (ioCollector.ShouldEarlyOut())
+							return;
+					}
+				}
+			}
 		}
-		ioCollector.AddHit(CollideShapeResult(cp1, cp2, axis, depth, inSubShapeIDCreator1.GetID(), inSubShapeIDCreator2.GetID(), TransformedShape::sGetBodyID(ioCollector.GetContext())));
+	}
+
+	/// SDF vs SDF: sample shape1's near-surface grid nodes (strided to a
+	/// bounded count) in shape2's field and emit push-out contacts.
+	void sCollideSDFVsSDF(const Shape *inShape1, const Shape *inShape2, Vec3Arg inScale1, Vec3Arg inScale2, Mat44Arg inCenterOfMassTransform1, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, const CollideShapeSettings &inCollideShapeSettings, CollideShapeCollector &ioCollector, const ShapeFilter &inShapeFilter)
+	{
+		const SDFShape *sdfShape1 = static_cast<const SDFShape *>(inShape1);
+		const SDFShape *sdfShape2 = static_cast<const SDFShape *>(inShape2);
+		const SignedDistanceField *fieldA = sdfShape1->GetField();
+		const SignedDistanceField *fieldB = sdfShape2->GetField();
+		if (!fieldA || !fieldB || !fieldA->IsValid() || !fieldB->IsValid())
+			return;
+
+		const float maxSep = inCollideShapeSettings.mMaxSeparationDistance;
+		const uint dx = fieldA->GetDimension(0), dy = fieldA->GetDimension(1), dz = fieldA->GetDimension(2);
+		if (dx == 0 || dy == 0 || dz == 0)
+			return;
+		const uint64 total = uint64(dx) * dy * dz;
+		uint stride = 1;
+		while (stride < std::max({ dx, dy, dz }) && total / (uint64(stride) * stride * stride) > 250000)
+			++stride;
+
+		const float cellA = std::max(fieldA->GetCellSize(), 1e-6f);
+		const float band = maxSep + 2.0f * cellA;
+		const Vec3 originA = fieldA->GetBounds().mMin;
+
+		Mat44 invCOM2 = inCenterOfMassTransform2.InversedRotationTranslation();
+		const BodyID bodyID = TransformedShape::sGetBodyID(ioCollector.GetContext());
+
+		for (uint iz = 0; iz < dz; iz += stride)
+		{
+			for (uint iy = 0; iy < dy; iy += stride)
+			{
+				for (uint ix = 0; ix < dx; ix += stride)
+				{
+					float dA = fieldA->GetNodeValue(ix, iy, iz);
+					if (dA > band || dA < -band)
+						continue;
+					Vec3 pA = originA + Vec3(float(ix), float(iy), float(iz)) * cellA;
+					Vec3 pWorld = sFieldToWorld(inCenterOfMassTransform1, inScale1, sdfShape1->GetCenterOfMass(), pA);
+					Vec3 pB = sWorldToField(inCenterOfMassTransform2, inScale2, sdfShape2->GetCenterOfMass(), pWorld, invCOM2);
+					float dB = fieldB->Sample(pB);
+					if (dB > maxSep)
+						continue;
+					Vec3 gradB = fieldB->SampleGradient(pB);
+					Vec3 normalWorld = sFieldDirToWorld(inCenterOfMassTransform2, inScale2, gradB); // from SDF2 toward shape1
+					Vec3 gradA = fieldA->SampleGradient(pA);
+					Vec3 cp1 = sFieldToWorld(inCenterOfMassTransform1, inScale1, sdfShape1->GetCenterOfMass(), pA - gradA * dA);
+					Vec3 cp2 = sFieldToWorld(inCenterOfMassTransform2, inScale2, sdfShape2->GetCenterOfMass(), pB - gradB * dB);
+					ioCollector.AddHit(CollideShapeResult(cp1, cp2, -normalWorld, -dB, inSubShapeIDCreator1.GetID(), inSubShapeIDCreator2.GetID(), bodyID));
+					if (ioCollector.ShouldEarlyOut())
+						return;
+				}
+			}
+		}
 	}
 
 	void sCastVsSDF(const ShapeCast &inShapeCast, const ShapeCastSettings &inShapeCastSettings, const Shape *inShape, Vec3Arg inScale, [[maybe_unused]] const ShapeFilter &inShapeFilter, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, CastShapeCollector &ioCollector)
@@ -599,23 +748,36 @@ void SDFShape::sRegister()
 		CollisionDispatch::sRegisterCollideShape(s, EShapeSubType::User1, sCollideConvexVsSDF);
 		CollisionDispatch::sRegisterCollideShape(EShapeSubType::User1, s, CollisionDispatch::sReversedCollideShape);
 	}
-	// Non-convex partners: bounding-sphere approximation in both orders
+	// Compound / decorated shapes: exact per-leaf dispatch (deepest hit per
+	// leaf pair) through Jolt's CollideShapeVsShapePerLeaf.
+	for (EShapeSubType s : { EShapeSubType::StaticCompound, EShapeSubType::MutableCompound, EShapeSubType::RotatedTranslated, EShapeSubType::Scaled, EShapeSubType::OffsetCenterOfMass })
+	{
+		CollisionDispatch::sRegisterCollideShape(s, EShapeSubType::User1, sCollideNonConvexVsSDF);
+		CollisionDispatch::sRegisterCollideShape(EShapeSubType::User1, s, CollisionDispatch::sReversedCollideShape);
+	}
+	// Triangle-soup shapes (Mesh, HeightField, SoftBody, Plane) and any other
+	// non-convex subtype (incl. user shapes): sampled triangle-vs-SDF contacts.
 	for (EShapeSubType s : sAllSubShapeTypes)
 	{
-		if (s == EShapeSubType::User1)
+		if (s == EShapeSubType::User1 || s == EShapeSubType::Empty)
 			continue;
-		bool isConvex = false;
+		bool handled = false;
 		for (EShapeSubType c : sConvexSubShapeTypes)
 			if (c == s)
-				isConvex = true;
-		if (!isConvex)
+				handled = true;
+		if (s == EShapeSubType::StaticCompound || s == EShapeSubType::MutableCompound || s == EShapeSubType::RotatedTranslated || s == EShapeSubType::Scaled || s == EShapeSubType::OffsetCenterOfMass)
+			handled = true;
+		if (!handled)
 		{
-			CollisionDispatch::sRegisterCollideShape(s, EShapeSubType::User1, sCollideSphereApprox);
-			CollisionDispatch::sRegisterCollideShape(EShapeSubType::User1, s, sCollideSphereApprox);
+			CollisionDispatch::sRegisterCollideShape(s, EShapeSubType::User1, sCollideTrianglesVsSDF);
+			CollisionDispatch::sRegisterCollideShape(EShapeSubType::User1, s, CollisionDispatch::sReversedCollideShape);
 		}
 	}
-	// SDF vs SDF: bounding sphere approximation
-	CollisionDispatch::sRegisterCollideShape(EShapeSubType::User1, EShapeSubType::User1, sCollideSphereApprox);
+	// Empty shapes never collide with an SDF.
+	CollisionDispatch::sRegisterCollideShape(EShapeSubType::Empty, EShapeSubType::User1, sCollideNothing);
+	CollisionDispatch::sRegisterCollideShape(EShapeSubType::User1, EShapeSubType::Empty, sCollideNothing);
+	// SDF vs SDF: near-surface node sampling.
+	CollisionDispatch::sRegisterCollideShape(EShapeSubType::User1, EShapeSubType::User1, sCollideSDFVsSDF);
 
 	// Casts: anything vs SDF (marching, exact for sphere casters) + reversed
 	for (EShapeSubType s : sAllSubShapeTypes)
