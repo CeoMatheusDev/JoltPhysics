@@ -965,3 +965,141 @@ TEST_SUITE("ParticleBodyCouplingTests")
 	}
 }
 
+TEST_SUITE("FEMBodyCouplingTests")
+{
+	TEST_CASE("TestFEMMomentumConservationVsBody")
+	{
+		PhysicsTestContext context(1.0f / 60.0f);
+		context.ZeroGravity();
+		BodyID boxID = sMakeBox(context, Vec3::sZero(), Vec3::sReplicate(0.5f), EMotionType::Dynamic, Layers::MOVING, 100.0f);
+
+		FEMBody::Settings femSettings;
+		femSettings.mGravity = Vec3::sZero();
+		femSettings.mRayleighDamping = 0.0f;
+		femSettings.mNumSubsteps = 8;
+		FEMBody fem(femSettings);
+		CHECK(fem.CreateBoxGrid(Vec3(-3.5f, -0.5f, -0.5f), Vec3(-2.5f, 0.5f, 0.5f), 2, 2, 2));
+		for (uint i = 0; i < fem.GetNumVertices(); ++i)
+			fem.SetVertexVelocity(i, Vec3(3, 0, 0)); // total FEM mass = 1000 kg * 1 m^3, momentum x = 3000
+		fem.SetPhysicsSystem(context.GetSystem());
+
+		const float dt = 1.0f / 60.0f;
+		for (int step = 0; step < 120; ++step)
+		{
+			fem.Step(dt);
+			context.GetSystem()->Update(dt, 1, context.GetTempAllocator(), context.GetJobSystem());
+		}
+		double femMomentumX = 0.0;
+		for (uint i = 0; i < fem.GetNumVertices(); ++i)
+		{
+			float invMass = fem.GetVertexInvMass(i);
+			if (invMass > 0.0f)
+				femMomentumX += double(1.0f / invMass) * fem.GetVertexVelocity(i).GetX();
+		}
+		double bodyMomentumX = 100.0 * context.GetBodyInterface().GetLinearVelocity(boxID).GetX();
+		CHECK_APPROX_EQUAL(float(femMomentumX + bodyMomentumX), 3000.0f, 30.0f); // within 1%
+		CHECK(context.GetBodyInterface().GetLinearVelocity(boxID).GetX() > 0.5f);
+		CHECK(fem.GetLastStepBodyContactCount() >= 0); // diagnostic runs without crashing
+	}
+
+	TEST_CASE("TestFEMSoftLandingOnStaticBox")
+	{
+		PhysicsTestContext context(1.0f / 60.0f);
+		sMakeBox(context, Vec3(0, 0.5f, 0), Vec3(5, 0.5f, 5), EMotionType::Static, Layers::NON_MOVING, 1000.0f);
+
+		FEMBody::Settings femSettings;
+		femSettings.mNumSubsteps = 8;
+		femSettings.mNodeCollisionRadius = 0.05f;
+		FEMBody fem(femSettings);
+		CHECK(fem.CreateBoxGrid(Vec3(-0.5f, 2.0f, -0.5f), Vec3(0.5f, 3.0f, 0.5f), 2, 2, 2));
+		fem.SetPhysicsSystem(context.GetSystem());
+
+		const float dt = 1.0f / 60.0f;
+		for (int step = 0; step < 180; ++step)
+		{
+			fem.Step(dt);
+			context.GetSystem()->Update(dt, 1, context.GetTempAllocator(), context.GetJobSystem());
+		}
+		float minY = FLT_MAX;
+		bool finite = true;
+		for (uint i = 0; i < fem.GetNumVertices(); ++i)
+		{
+			Vec3 p = fem.GetVertexPosition(i);
+			minY = std::min(minY, p.GetY());
+			finite = finite && sAllFinite(p) && sAllFinite(fem.GetVertexVelocity(i));
+		}
+		CHECK(finite);
+		CHECK(minY > 0.85f); // resting on top (y=1) with node radius, not sunk through
+		CHECK(minY < 1.25f); // actually landed (did not hover)
+		CHECK(fem.GetLastStepBodyContactCount() > 0); // resting contact persists
+		CHECK(fem.GetNumInvertedElements() == 0);
+	}
+
+	TEST_CASE("TestFEMInvertedElementRecovery")
+	{
+		auto runScenario = [](bool inRecovery) {
+			FEMBody::Settings settings;
+			settings.mGravity = Vec3::sZero();
+			settings.mRayleighDamping = 0.0f;
+			settings.mYoungsModulus = 1e3f; // soft: elastic forces weak vs imposed velocity
+			settings.mNumSubsteps = 4;
+			settings.mRecoverInvertedElements = inRecovery;
+			FEMBody fem(settings);
+			fem.CreateBoxGrid(Vec3::sZero(), Vec3::sOne(), 2, 2, 2);
+			// Centre vertex (1,1,1) of the 3x3x3 grid = index 13, driven hard across cells.
+			fem.SetVertexVelocity(13, Vec3(100, 0, 0));
+			fem.Step(1.0f / 60.0f);
+			bool finite = true;
+			for (uint i = 0; i < fem.GetNumVertices(); ++i)
+				finite = finite && sAllFinite(fem.GetVertexPosition(i));
+			return std::make_pair(fem.GetNumInvertedElements(), finite);
+		};
+		auto withRecovery = runScenario(true);
+		auto withoutRecovery = runScenario(false);
+		CHECK(withRecovery.second);
+		CHECK(withoutRecovery.second);
+		CHECK(withRecovery.first <= withoutRecovery.first);
+	}
+
+	TEST_CASE("TestFEMPinnedBoundaryVelocity")
+	{
+		FEMBody::Settings settings;
+		settings.mGravity = Vec3::sZero();
+		settings.mRayleighDamping = 0.0f;
+		settings.mYoungsModulus = 1e3f;
+		settings.mNumSubsteps = 1; // velocity = (target - pos) / dt directly observable
+		FEMBody fem(settings);
+		fem.CreateBoxGrid(Vec3::sZero(), Vec3::sOne(), 2, 2, 2);
+		fem.PinVertex(13, fem.GetVertexPosition(13));
+		const float dt = 1.0f / 60.0f;
+		Vec3 target = fem.GetVertexPosition(13) + Vec3(2.0f * dt, 0, 0); // prescribed speed 2 m/s
+		fem.SetPinTarget(13, target);
+		fem.Step(dt);
+		CHECK_APPROX_EQUAL(fem.GetVertexPosition(13), target, 1e-5f);
+		CHECK_APPROX_EQUAL(fem.GetVertexVelocity(13), Vec3(2, 0, 0), 0.05f);
+	}
+
+	TEST_CASE("TestFEMBodyFilterPassThrough")
+	{
+		PhysicsTestContext context(1.0f / 60.0f);
+		BodyID groundID = sMakeBox(context, Vec3(0, 0.5f, 0), Vec3(5, 0.5f, 5), EMotionType::Static, Layers::NON_MOVING, 1000.0f);
+
+		FEMBody fem;
+		CHECK(fem.CreateBoxGrid(Vec3(-0.5f, 2.0f, -0.5f), Vec3(0.5f, 3.0f, 0.5f), 2, 2, 2));
+		fem.SetPhysicsSystem(context.GetSystem());
+		IgnoreSingleBodyFilter filter(groundID);
+		fem.SetBodyFilter(&filter);
+
+		const float dt = 1.0f / 60.0f;
+		for (int step = 0; step < 60; ++step) // 1 s of free fall from y~2-3: passes y=1 top
+		{
+			fem.Step(dt);
+			context.GetSystem()->Update(dt, 1, context.GetTempAllocator(), context.GetJobSystem());
+		}
+		float minY = FLT_MAX;
+		for (uint i = 0; i < fem.GetNumVertices(); ++i)
+			minY = std::min(minY, fem.GetVertexPosition(i).GetY());
+		CHECK(minY < 0.9f); // fell through the filtered-out box
+	}
+}
+

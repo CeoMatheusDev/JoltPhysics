@@ -7,10 +7,18 @@
 #include <Jolt/Core/NonCopyable.h>
 #include <Jolt/Math/Vec3.h>
 #include <Jolt/Math/Mat44.h>
+#include <Jolt/Core/Reference.h>
+#include <Jolt/Physics/Body/BodyFilter.h>
+#include <Jolt/Physics/Body/BodyID.h>
+#include <Jolt/Physics/Collision/ObjectLayer.h>
+#include <Jolt/Physics/Collision/ShapeFilter.h>
+#include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 
 JPH_NAMESPACE_BEGIN
 
 class SignedDistanceField;
+class PhysicsSystem;
+class SphereShape;
 
 /// Finite-element deformable body based on a tetrahedral volume mesh.
 ///
@@ -45,6 +53,19 @@ public:
 		uint			mNumSubsteps = 8;				///< Solver substeps per Step (stability control)
 		float			mGroundY = -FLT_MAX;			///< Ground plane height (disabled when -FLT_MAX)
 		float			mGroundFriction = 0.5f;			///< 0..1 tangential velocity retained factor is (1-friction)
+		// Rigid-body coupling (active when SetPhysicsSystem() has been called)
+		float			mNodeCollisionRadius = 0.05f;///< Sphere radius used to query each vertex against bodies (m)
+		float			mBodyFriction = 0.5f;		///< Friction vs bodies (combined with the body's by sqrt(product) when mUseBodyMaterial)
+		float			mBodyRestitution = 0.0f;	///< Restitution vs bodies (combined with the body's by max when mUseBodyMaterial)
+		bool			mUseBodyMaterial = true;	///< Combine friction/restitution with the contacted body's values
+		float			mBodyPenetrationSlop = 0.001f; ///< Penetration allowed without correction vs bodies (m)
+		float			mBodyBaumgarte = 0.2f;		///< Fraction of (depth - slop) recovered as bias velocity per substep
+		float			mBodyMaxRecoveryVelocity = 10.0f; ///< Cap on Baumgarte bias velocity vs bodies (m/s)
+
+		// Inverted-element recovery: after each substep, vertices of elements with
+		// det(F) < 0 are restored to their previous-substep positions and their
+		// velocities damped. Prevents a single bad impact from poisoning the mesh.
+		bool			mRecoverInvertedElements = true;
 	};
 
 	struct Tet
@@ -73,6 +94,7 @@ public:
 	uint				GetNumVertices() const { return uint(mPositions.size()); }
 	uint				GetNumTets() const { return uint(mTets.size()); }
 	Vec3				GetVertexPosition(uint inIndex) const { return mPositions[inIndex]; }
+	void				SetVertexPosition(uint inIndex, Vec3Arg inV) { if (inIndex < mPositions.size()) mPositions[inIndex] = inV; }
 	Vec3				GetVertexVelocity(uint inIndex) const { return mVelocities[inIndex]; }
 	void				SetVertexVelocity(uint inIndex, Vec3Arg inV) { mVelocities[inIndex] = inV; }
 	float				GetVertexInvMass(uint inIndex) const { return mInvMass[inIndex]; }
@@ -89,6 +111,31 @@ public:
 
 	/// Optional SDF collider for collision (non-owning).
 	void				SetSDFCollider(const SignedDistanceField *inSDF) { mSDF = inSDF; }
+
+	/// Attach a PhysicsSystem for two-way rigid-body coupling (non-owning).
+	/// Each substep, every free vertex is queried (as a sphere of
+	/// Settings::mNodeCollisionRadius) against the narrowphase; vertex
+	/// velocities are corrected with the rigid-body effective mass and the
+	/// equal-and-opposite impulse is accumulated onto the body
+	/// (AddImpulse/AddAngularImpulse), so momentum is conserved across the
+	/// coupling. Sensor bodies are ignored; static/kinematic bodies
+	/// contribute their point velocity but receive no impulse. Must be used
+	/// outside PhysicsSystem::Update, between steps.
+	void				SetPhysicsSystem(PhysicsSystem *inPhysicsSystem) { mPhysicsSystem = inPhysicsSystem; }
+	PhysicsSystem *		GetPhysicsSystem() const { return mPhysicsSystem; }
+
+	/// Collision filters for the rigid-body coupling queries (non-owning, nullptr = accept all).
+	void				SetBodyFilter(const BodyFilter *inFilter) { mBodyFilter = inFilter; }
+	void				SetObjectLayerFilter(const ObjectLayerFilter *inFilter) { mObjectLayerFilter = inFilter; }
+	void				SetBroadPhaseLayerFilter(const BroadPhaseLayerFilter *inFilter) { mBroadPhaseLayerFilter = inFilter; }
+	void				SetShapeFilter(const ShapeFilter *inFilter) { mShapeFilter = inFilter; }
+
+	/// Number of elements currently inverted (det(F) <= 0). Diagnostic for robustness monitoring.
+	uint				GetNumInvertedElements() const;
+	/// Number of inverted elements detected (and recovered, if enabled) in the last Step().
+	uint				GetLastStepInvertedElementCount() const { return mLastInvertedCount; }
+	/// Number of body contacts resolved in the last Step() (rigid-body coupling diagnostic).
+	uint				GetLastStepBodyContactCount() const { return mLastBodyContactCount; }
 
 	/// Advance by inDeltaTime using internal substeps.
 	void				Step(float inDeltaTime);
@@ -107,6 +154,23 @@ private:
 	struct Pin { bool mPinned = false; Vec3 mTarget = Vec3::sZero(); };
 	void				AssembleForces(Array<Vec3> &outForces) const;
 	void				Substep(float inDt);
+	void				CollideNodesWithBodies(float inDt);
+	void				RecoverInvertedElements();
+
+	struct BodyAccum
+	{
+		BodyID			mBodyID;
+		bool			mIsDynamic = false;
+		float			mInvMass = 0.0f;
+		Quat			mRotation = Quat::sIdentity();
+		Vec3			mCenterOfMass = Vec3::sZero();
+		Vec3			mLinearVelocity = Vec3::sZero();
+		Vec3			mAngularVelocity = Vec3::sZero();
+		float			mFriction = 0.5f;
+		float			mRestitution = 0.0f;
+		Vec3			mImpulse = Vec3::sZero();		///< Accumulated linear impulse for the body
+		Vec3			mAngularImpulse = Vec3::sZero();///< Accumulated angular impulse for the body
+	};
 
 	Settings			mSettings;
 	Array<Vec3>			mPositions;
@@ -116,6 +180,16 @@ private:
 	Array<Pin>			mPins;
 	Array<Tet>			mTets;
 	const SignedDistanceField * mSDF = nullptr;
+	Array<Vec3>			mPrevSubstepPositions;
+	PhysicsSystem *		mPhysicsSystem = nullptr;
+	const BodyFilter *	mBodyFilter = nullptr;
+	const ObjectLayerFilter * mObjectLayerFilter = nullptr;
+	const BroadPhaseLayerFilter * mBroadPhaseLayerFilter = nullptr;
+	const ShapeFilter *	mShapeFilter = nullptr;
+	Ref<SphereShape>		mQuerySphere;
+	Array<BodyAccum>		mBodyAccums;
+	uint					mLastInvertedCount = 0;
+	uint					mLastBodyContactCount = 0;
 };
 
 JPH_NAMESPACE_END

@@ -4,6 +4,14 @@
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Deformable/FEMBody.h>
 #include <Jolt/Physics/SDF/SignedDistanceField.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/Body/BodyLockInterface.h>
+#include <Jolt/Physics/Body/Body.h>
+#include <Jolt/Physics/Body/MotionProperties.h>
+#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <cmath>
 
 JPH_NAMESPACE_BEGIN
@@ -27,6 +35,7 @@ namespace
 uint FEMBody::SetMesh(const Array<Vec3> &inVertices, const Array<uint32> &inTetIndices)
 {
 	mPositions = inVertices;
+	mPrevSubstepPositions = inVertices;
 	mVelocities.resize(inVertices.size(), Vec3::sZero());
 	mForces.resize(inVertices.size(), Vec3::sZero());
 	mInvMass.resize(inVertices.size(), 0.0f);
@@ -156,6 +165,14 @@ Mat44 FEMBody::ComputeStress(uint inTetIndex) const
 	Mat44 F = ComputeDeformationGradient(inTetIndex);
 	float J = F.GetDeterminant3x3();
 	Mat44 FinvT = F.Inversed3x3().Transposed3x3();
+	// Sanitize non-finite entries (singular F): a NaN here would poison every
+	// attached vertex force in one assembly. Zero columns are clamped below.
+	for (int c = 0; c < 3; ++c)
+	{
+		Vec3 col = FinvT.GetColumn3(c);
+		if (!std::isfinite(col.GetX()) || !std::isfinite(col.GetY()) || !std::isfinite(col.GetZ()))
+			FinvT.SetColumn3(c, Vec3::sZero());
+	}
 	// Inversion safeguard: when an element is inverted or nearly degenerate (e.g. during
 	// ground impact) F^{-T} explodes and explicit integration diverges. Clamp its column
 	// norms and the ln(J) term - a standard practical regularisation that keeps the
@@ -245,6 +262,7 @@ void FEMBody::Substep(float inDt)
 {
 	if (mPositions.empty() || mTets.empty())
 		return;
+	mPrevSubstepPositions = mPositions; // for inverted-element recovery
 	Array<Vec3> elasticForces;
 	AssembleForces(elasticForces);
 	float damp = std::exp(-mSettings.mRayleighDamping * inDt);
@@ -252,9 +270,13 @@ void FEMBody::Substep(float inDt)
 	{
 		if (mPins[i].mPinned)
 		{
-			// Kinematic pin: move directly toward target, zero velocity.
+			// Kinematic pin: move directly to the target. The prescribed
+			// velocity (target - previous position) / dt is reported so that
+			// coupling (rigid bodies, external forces on neighbours) sees the
+			// true boundary velocity when a pin is driven along a trajectory;
+			// for a static pin this decays to zero after the first substep.
+			mVelocities[i] = inDt > 0.0f ? (mPins[i].mTarget - mPositions[i]) / inDt : Vec3::sZero();
 			mPositions[i] = mPins[i].mTarget;
-			mVelocities[i] = Vec3::sZero();
 			continue;
 		}
 		if (mInvMass[i] <= 0.0f)
@@ -307,6 +329,20 @@ void FEMBody::Substep(float inDt)
 		mPositions[i] = p;
 		mVelocities[i] = v;
 	}
+	// Rigid-body coupling (two-way impulses) and inverted-element recovery.
+	if (mPhysicsSystem)
+		CollideNodesWithBodies(inDt);
+	if (mSettings.mRecoverInvertedElements)
+		RecoverInvertedElements();
+	else
+	{
+		// Still count inversions for diagnostics.
+		uint count = 0;
+		for (uint tIdx = 0; tIdx < mTets.size(); ++tIdx)
+			if (ComputeDeformationGradient(tIdx).GetDeterminant3x3() < 0.0f)
+				++count;
+		mLastInvertedCount += count;
+	}
 	// Clear external forces after consuming them in this substep (first substep only semantics:
 	// forces are re-applied each substep if caller adds them per Step; clear here to avoid accumulation).
 	for (auto &f : mForces)
@@ -317,10 +353,200 @@ void FEMBody::Step(float inDeltaTime)
 {
 	if (inDeltaTime <= 0.0f || mTets.empty())
 		return;
+	mLastInvertedCount = 0;
+	mLastBodyContactCount = 0;
 	uint substeps = std::max(mSettings.mNumSubsteps, 1u);
 	float h = inDeltaTime / float(substeps);
 	for (uint s = 0; s < substeps; ++s)
 		Substep(h);
 }
+
+uint FEMBody::GetNumInvertedElements() const
+{
+	uint count = 0;
+	for (uint tIdx = 0; tIdx < mTets.size(); ++tIdx)
+		if (ComputeDeformationGradient(tIdx).GetDeterminant3x3() <= 0.0f)
+			++count;
+	return count;
+}
+
+void FEMBody::RecoverInvertedElements()
+{
+	Array<uint8> bad(mPositions.size(), uint8(0));
+	uint count = 0;
+	for (uint tIdx = 0; tIdx < mTets.size(); ++tIdx)
+	{
+		if (ComputeDeformationGradient(tIdx).GetDeterminant3x3() < 0.0f)
+		{
+			++count;
+			const Tet &tet = mTets[tIdx];
+			for (int k = 0; k < 4; ++k)
+				bad[tet.mIndices[k]] = uint8(1);
+		}
+	}
+	mLastInvertedCount += count;
+	if (count == 0)
+		return;
+	// Restore vertices of inverted elements to their previous-substep positions
+	// and damp their velocities. Shared vertices are restored once (flagged).
+	for (uint i = 0; i < mPositions.size(); ++i)
+	{
+		if (!bad[i] || mPins[i].mPinned || mInvMass[i] <= 0.0f)
+			continue;
+		mPositions[i] = mPrevSubstepPositions[i];
+		mVelocities[i] *= 0.25f;
+	}
+}
+
+void FEMBody::CollideNodesWithBodies(float inDt)
+{
+	if (!mPhysicsSystem)
+		return;
+	if (!mQuerySphere)
+		mQuerySphere = new SphereShape(1.0f);
+	mBodyAccums.clear();
+
+	const NarrowPhaseQuery &query = mPhysicsSystem->GetNarrowPhaseQuery();
+	const BodyLockInterface &lockInterface = mPhysicsSystem->GetBodyLockInterface();
+	BodyInterface &bodyInterface = mPhysicsSystem->GetBodyInterface();
+	const BroadPhaseLayerFilter defaultBPFilter;
+	const ObjectLayerFilter defaultObjectFilter;
+	const BodyFilter defaultBodyFilter;
+	const ShapeFilter defaultShapeFilter;
+	const BroadPhaseLayerFilter &bpFilter = mBroadPhaseLayerFilter ? *mBroadPhaseLayerFilter : defaultBPFilter;
+	const ObjectLayerFilter &objectFilter = mObjectLayerFilter ? *mObjectLayerFilter : defaultObjectFilter;
+	const BodyFilter &bodyFilter = mBodyFilter ? *mBodyFilter : defaultBodyFilter;
+	const ShapeFilter &shapeFilter = mShapeFilter ? *mShapeFilter : defaultShapeFilter;
+
+	CollideShapeSettings collideSettings;
+	collideSettings.mMaxSeparationDistance = 0.0f;
+	collideSettings.mCollectFacesMode = ECollectFacesMode::CollectFaces;
+
+	float radius = std::max(mSettings.mNodeCollisionRadius, 1e-4f);
+	Vec3 scale = Vec3::sReplicate(radius);
+	AllHitCollisionCollector<CollideShapeCollector> collector;
+
+	auto findOrAddBody = [&](const BodyID &inBodyID) -> int {
+		for (uint i = 0; i < mBodyAccums.size(); ++i)
+			if (mBodyAccums[i].mBodyID == inBodyID)
+				return int(i);
+		BodyAccum accum;
+		accum.mBodyID = inBodyID;
+		{
+			BodyLockRead lock(lockInterface, inBodyID);
+			const Body *body = &lock.GetBody();
+			if (!body || body->IsSensor())
+				return -1; // sensors are ignored by the coupler
+			accum.mIsDynamic = body->GetMotionType() == EMotionType::Dynamic;
+			accum.mRotation = body->GetRotation();
+			accum.mCenterOfMass = Vec3(body->GetCenterOfMassPosition());
+			accum.mFriction = body->GetFriction();
+			accum.mRestitution = body->GetRestitution();
+			const MotionProperties *mp = body->GetMotionPropertiesUnchecked();
+			if (mp && body->GetMotionType() != EMotionType::Static)
+			{
+				accum.mLinearVelocity = mp->GetLinearVelocity();
+				accum.mAngularVelocity = mp->GetAngularVelocity();
+				accum.mInvMass = accum.mIsDynamic ? mp->GetInverseMassUnchecked() : 0.0f;
+			}
+		}
+		mBodyAccums.push_back(accum);
+		return int(mBodyAccums.size() - 1);
+	};
+
+	for (uint i = 0; i < mPositions.size(); ++i)
+	{
+		if (mPins[i].mPinned || mInvMass[i] <= 0.0f)
+			continue;
+		Vec3 nodeVel = mVelocities[i];
+		collector.Reset();
+		query.CollideShape(mQuerySphere, scale, RMat44::sTranslation(RVec3(mPositions[i])), collideSettings, RVec3::sZero(), collector, bpFilter, objectFilter, bodyFilter, shapeFilter);
+		for (const CollideShapeResult &hit : collector.mHits)
+		{
+			if (hit.mPenetrationDepth <= 0.0f)
+				continue;
+			// Penetration axis is not guaranteed normalized by all handlers.
+			Vec3 axis = hit.mPenetrationAxis;
+			float axisLength = axis.Length();
+			if (axisLength < 1e-8f)
+				continue;
+			Vec3 normal = -axis / axisLength; // from body toward the node
+			int bodyIndex = findOrAddBody(hit.mBodyID2);
+			if (bodyIndex < 0)
+				continue;
+			BodyAccum &accum = mBodyAccums[uint(bodyIndex)];
+			Vec3 r = hit.mContactPointOn2 - accum.mCenterOfMass;
+			Vec3 bodyPointVel = accum.mLinearVelocity + accum.mAngularVelocity.Cross(r);
+			Vec3 relVel = nodeVel - bodyPointVel;
+			float invMn = mInvMass[i];
+
+			float friction = mSettings.mUseBodyMaterial ? std::sqrt(std::max(0.0f, mSettings.mBodyFriction * accum.mFriction)) : mSettings.mBodyFriction;
+			float restitution = mSettings.mUseBodyMaterial ? std::max(mSettings.mBodyRestitution, accum.mRestitution) : mSettings.mBodyRestitution;
+
+			Vec3 arbitrary = std::fabs(normal.GetY()) < 0.9f ? Vec3::sAxisY() : Vec3::sAxisX();
+			Vec3 tangent1 = (arbitrary - normal * arbitrary.Dot(normal)).NormalizedOr(Vec3::sAxisX());
+			Vec3 tangent2 = normal.Cross(tangent1);
+
+			auto effectiveMass = [&](Vec3Arg inDir) -> float {
+				float k = invMn + accum.mInvMass;
+				if (accum.mIsDynamic)
+				{
+					BodyLockRead lock(lockInterface, accum.mBodyID);
+					const Body *body = &lock.GetBody();
+					const MotionProperties *mp = body ? body->GetMotionPropertiesUnchecked() : nullptr;
+					if (mp)
+					{
+						Vec3 ang = mp->MultiplyWorldSpaceInverseInertiaByVector(accum.mRotation, r.Cross(inDir));
+						k += inDir.Dot(ang.Cross(r));
+					}
+				}
+				return std::max(k, 1e-12f);
+			};
+
+			float bias = mSettings.mBodyBaumgarte * std::max(0.0f, hit.mPenetrationDepth - mSettings.mBodyPenetrationSlop) / std::max(inDt, 1e-6f);
+			if (mSettings.mBodyMaxRecoveryVelocity >= 0.0f)
+				bias = std::min(bias, mSettings.mBodyMaxRecoveryVelocity);
+			float vn = relVel.Dot(normal);
+			float target = bias;
+			if (vn < -1.0f)
+				target = std::max(target, -restitution * vn);
+
+			Vec3 impulse = Vec3::sZero();
+			float dLambdaN = -(vn - target) / effectiveMass(normal);
+			if (dLambdaN > 0.0f)
+			{
+				impulse += normal * dLambdaN;
+				float maxFriction = friction * dLambdaN;
+				if (maxFriction > 0.0f)
+				{
+					float dLambdaT1 = Clamp(-relVel.Dot(tangent1) / effectiveMass(tangent1), -maxFriction, maxFriction);
+					float dLambdaT2 = Clamp(-relVel.Dot(tangent2) / effectiveMass(tangent2), -maxFriction, maxFriction);
+					impulse += tangent1 * dLambdaT1 + tangent2 * dLambdaT2;
+				}
+			}
+			nodeVel += impulse * invMn;
+			accum.mImpulse -= impulse;
+			accum.mAngularImpulse -= r.Cross(impulse);
+			++mLastBodyContactCount;
+
+			// Positional projection (weighted by inverse masses).
+			float weight = invMn / (invMn + accum.mInvMass);
+			float corr = std::max(0.0f, hit.mPenetrationDepth - mSettings.mBodyPenetrationSlop) * 0.5f * weight;
+			mPositions[i] += normal * corr;
+		}
+		mVelocities[i] = nodeVel;
+	}
+
+	for (const BodyAccum &accum : mBodyAccums)
+	{
+		if (!accum.mIsDynamic)
+			continue;
+		if (accum.mImpulse != Vec3::sZero())
+			bodyInterface.AddImpulse(accum.mBodyID, accum.mImpulse);
+		if (accum.mAngularImpulse != Vec3::sZero())
+			bodyInterface.AddAngularImpulse(accum.mBodyID, accum.mAngularImpulse);
+	}
+}
+
 
 JPH_NAMESPACE_END
