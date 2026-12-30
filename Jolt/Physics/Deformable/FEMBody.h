@@ -14,6 +14,7 @@
 #include <Jolt/Physics/Collision/ShapeFilter.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 #include <Jolt/ObjectStream/SerializableObject.h>
+#include <Jolt/Physics/Particles/ParticleSystem.h>
 
 JPH_NAMESPACE_BEGIN
 
@@ -69,6 +70,24 @@ public:
 		// det(F) < 0 are restored to their previous-substep positions and their
 		// velocities damped. Prevents a single bad impact from poisoning the mesh.
 		bool			mRecoverInvertedElements = true;
+
+		// Corotational linear elasticity: F is polar-decomposed each assembly
+		// (F = R·U) and stress is linear elasticity on the Biot strain
+		// (U − I) in the rotated frame, P = R·(λ tr(ε) I + 2μ ε). Objective
+		// under rigid rotation (zero stress for pure rotation) and robust for
+		// large rotations; falls back to Neo-Hookean per element when the
+		// polar decomposition fails (singular F).
+		bool			mCorotational = false;
+		// Hybrid XPBD: after force integration each substep, tet volumes are
+		// projected toward their rest volumes with one XPBD Gauss-Seidel
+		// pass (constraint C = V − V0, compliance α = scale·V0/K_bulk,
+		// K_bulk = λ + 2μ/3). Deviatoric response stays with the FEM stress;
+		// the projection removes volumetric drift/compression.
+		bool			mXPBDVolumeProjection = false;
+		float				mXPBDVolumeComplianceScale = 1.0f; ///< < 1 stiffer, > 1 softer
+		// Vertex self-collision: non-adjacent vertices closer than this
+		// thickness are pushed apart positionally each substep (0 = off).
+		float				mSelfCollisionThickness = 0.0f;
 	};
 
 	struct Tet
@@ -147,6 +166,10 @@ public:
 	uint				GetLastStepInvertedElementCount() const { return mLastInvertedCount; }
 	/// Number of body contacts resolved in the last Step() (rigid-body coupling diagnostic).
 	uint				GetLastStepBodyContactCount() const { return mLastBodyContactCount; }
+	/// Number of self-collision corrections applied in the last Step() (0 when disabled).
+	uint				GetLastStepSelfCollisionCount() const { return mLastSelfCollisionCount; }
+	/// Current total signed volume of the mesh (sum of tet volumes; diagnostic).
+	float				GetCurrentVolume() const;
 
 	/// Advance by inDeltaTime using internal substeps.
 	void				Step(float inDeltaTime);
@@ -171,6 +194,13 @@ private:
 	void				Substep(float inDt);
 	void				CollideNodesWithBodies(float inDt);
 	void				RecoverInvertedElements();
+	/// One XPBD Gauss-Seidel pass over tet-volume constraints (see Settings).
+	void				ProjectVolumesXPBD(float inDt);
+	/// Positional vertex self-collision for non-adjacent pairs (see Settings).
+	void				ResolveSelfCollisions(float inDt);
+	/// (Re)build the vertex adjacency set used by self-collision (lazy; see EnsureBuffers).
+	void				RebuildAdjacency();
+	bool				AreAdjacent(uint inA, uint inB) const;
 
 	struct BodyAccum
 	{
@@ -205,6 +235,12 @@ private:
 	Array<BodyAccum>		mBodyAccums;
 	uint					mLastInvertedCount = 0;
 	uint					mLastBodyContactCount = 0;
+	uint					mLastSelfCollisionCount = 0;
+	Array<Vec3>				mProjectionDelta;			///< Scratch positional corrections (XPBD / self-collision)
+	Array<uint64>			mAdjacentPairs;			///< Sorted (min<<32|max) vertex pairs sharing a tet
+	SpatialHashGrid			mSelfGrid;				///< Scratch grid for self-collision queries
+	Array<float>			mGridPosX, mGridPosY, mGridPosZ; ///< SoA scratch views for mSelfGrid
+	bool					mAdjacencyDirty = true;	///< Rebuild mAdjacentPairs at next Step
 };
 
 JPH_NAMESPACE_END

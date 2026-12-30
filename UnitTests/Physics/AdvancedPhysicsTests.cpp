@@ -398,6 +398,181 @@ TEST_SUITE("FEMTests")
 			body.Step(1.0f / 240.0f);
 		CHECK_APPROX_EQUAL(body.GetVertexPosition(0), pinPos, 1e-6f);
 	}
+
+	TEST_CASE("TestCorotationalRestAndRotation")
+	{
+		FEMBody::Settings settings;
+		settings.mGravity = Vec3::sZero();
+		settings.mCorotational = true;
+		settings.mRayleighDamping = 0.0f;
+		FEMBody body(settings);
+		CHECK(body.CreateBoxGrid(Vec3(-0.5f, -0.5f, -0.5f), Vec3(0.5f, 0.5f, 0.5f), 3, 3, 3));
+		const uint numVerts = body.GetNumVertices();
+		Array<Vec3> rest;
+		for (uint i = 0; i < numVerts; ++i)
+			rest.push_back(body.GetVertexPosition(i));
+
+		auto maxStressNorm = [&]() {
+			float mx = 0.0f;
+			for (uint t = 0; t < body.GetNumTets(); ++t)
+			{
+				Mat44 P = body.ComputeStress(t);
+				float n = 0.0f;
+				for (int c = 0; c < 3; ++c)
+					n += P.GetColumn3(c).LengthSq();
+				mx = std::max(mx, std::sqrt(n));
+			}
+			return mx;
+		};
+
+		// Rest state: (near-)zero stress and no drift
+		CHECK(maxStressNorm() < 5.0f);
+		for (int step = 0; step < 10; ++step)
+			body.Step(1.0f / 60.0f);
+		for (uint i = 0; i < numVerts; ++i)
+			CHECK_APPROX_EQUAL(body.GetVertexPosition(i), rest[i], 1e-4f);
+
+		// Pure rigid rotation: stress must vanish (objectivity of the corotated frame)
+		Quat rot = Quat::sRotation(Vec3(1, 2, 3).Normalized(), 0.9f);
+		for (uint i = 0; i < numVerts; ++i)
+			body.SetVertexPosition(i, rot * rest[i]);
+		CHECK(maxStressNorm() < 5.0f);
+
+		// Rigid spin dynamics: shape must be (approximately) preserved
+		for (uint i = 0; i < numVerts; ++i)
+		{
+			body.SetVertexPosition(i, rest[i]);
+			body.SetVertexVelocity(i, Vec3(0, 0, 2.5f).Cross(rest[i]));
+		}
+		for (int step = 0; step < 30; ++step)
+			body.Step(1.0f / 60.0f);
+		const FEMBody::Tet &tet0 = body.GetTets()[0];
+		for (int a = 0; a < 4; ++a)
+			for (int b = a + 1; b < 4; ++b)
+			{
+				float lenNow = (body.GetVertexPosition(tet0.mIndices[a]) - body.GetVertexPosition(tet0.mIndices[b])).Length();
+				float lenRest = (rest[tet0.mIndices[a]] - rest[tet0.mIndices[b]]).Length();
+				CHECK_APPROX_EQUAL(lenNow, lenRest, 0.08f * lenRest);
+			}
+		for (uint i = 0; i < numVerts; ++i)
+			CHECK(sAllFinite(body.GetVertexPosition(i)));
+	}
+
+	TEST_CASE("TestCorotationalGravitySag")
+	{
+		FEMBody::Settings settings;
+		settings.mYoungsModulus = 2e4f;
+		settings.mCorotational = true;
+		settings.mNumSubsteps = 16;
+		settings.mRayleighDamping = 1.0f;
+		FEMBody body(settings);
+		CHECK(body.CreateBoxGrid(Vec3(-0.6f, 0, -0.15f), Vec3(0.6f, 0.3f, 0.15f), 6, 2, 2));
+		// Pin the left end face (x = -0.6); track free-end vertex indices
+		Array<uint> tipIndices;
+		for (uint i = 0; i < body.GetNumVertices(); ++i)
+		{
+			Vec3 p = body.GetVertexPosition(i);
+			if (p.GetX() < -0.59f)
+				body.PinVertex(i);
+			if (p.GetX() > 0.59f)
+				tipIndices.push_back(i);
+		}
+		CHECK(!tipIndices.empty());
+		float tipY0 = 0.0f;
+		for (uint i : tipIndices)
+			tipY0 += body.GetVertexPosition(i).GetY();
+		tipY0 /= float(tipIndices.size());
+		for (int step = 0; step < 180; ++step)
+			body.Step(1.0f / 60.0f);
+		for (uint i = 0; i < body.GetNumVertices(); ++i)
+		{
+			CHECK(sAllFinite(body.GetVertexPosition(i)));
+			CHECK(sAllFinite(body.GetVertexVelocity(i)));
+		}
+		// Free end must have sagged downward
+		float tipY = 0.0f;
+		for (uint i : tipIndices)
+			tipY += body.GetVertexPosition(i).GetY();
+		tipY /= float(tipIndices.size());
+		CHECK(tipY < tipY0 - 0.05f);
+	}
+
+	TEST_CASE("TestXPBDVolumePreservation")
+	{
+		auto setupTet = [](FEMBody &body, bool inXPBD) {
+			FEMBody::Settings settings;
+			settings.mGravity = Vec3::sZero();
+			settings.mRayleighDamping = 0.0f;
+			settings.mNumSubsteps = 1;
+			settings.mXPBDVolumeProjection = inXPBD;
+			settings.mXPBDVolumeComplianceScale = 0.1f;
+			body.SetSettings(settings);
+			Array<Vec3> verts = { Vec3(0, 0, 0), Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1) };
+			Array<uint32> indices = { 0, 1, 2, 3 };
+			body.SetMesh(verts, indices);
+			Vec3 centroid(0.25f, 0.25f, 0.25f);
+			for (uint i = 0; i < 4; ++i)
+				body.SetVertexVelocity(i, 2.0f * (verts[i] - centroid)); // uniform expansion
+		};
+		FEMBody plain, hybrid;
+		setupTet(plain, false);
+		setupTet(hybrid, true);
+		const float v0 = plain.GetCurrentVolume();
+		CHECK(v0 > 0.16f);
+		CHECK(v0 < 0.18f); // 1/6
+
+		plain.Step(1.0f / 60.0f);
+		hybrid.Step(1.0f / 60.0f);
+		float plainRatio = plain.GetCurrentVolume() / v0;
+		float hybridRatio = hybrid.GetCurrentVolume() / v0;
+		CHECK(plainRatio > 1.05f);  // freely expanded ~10%
+		CHECK(hybridRatio < 1.03f); // XPBD projection pulled it back to ~V0
+		CHECK(hybridRatio < plainRatio);
+
+		// Sustained: run 30 steps, hybrid must stay near V0 while plain oscillates wider
+		float plainMax = plainRatio, hybridMax = hybridRatio;
+		for (int step = 0; step < 30; ++step)
+		{
+			plain.Step(1.0f / 60.0f);
+			hybrid.Step(1.0f / 60.0f);
+			plainMax = std::max(plainMax, std::fabs(plain.GetCurrentVolume() / v0));
+			hybridMax = std::max(hybridMax, std::fabs(hybrid.GetCurrentVolume() / v0));
+		}
+		CHECK(hybridMax < 1.3f);
+		CHECK(hybridMax < plainMax);
+		for (uint i = 0; i < 4; ++i)
+		{
+			CHECK(sAllFinite(hybrid.GetVertexPosition(i)));
+			CHECK(sAllFinite(plain.GetVertexPosition(i)));
+		}
+	}
+
+	TEST_CASE("TestFEMAdvancedSettingsSerialization")
+	{
+		FEMBody::Settings settings;
+		settings.mCorotational = true;
+		settings.mXPBDVolumeProjection = true;
+		settings.mXPBDVolumeComplianceScale = 0.37f;
+		settings.mSelfCollisionThickness = 0.21f;
+		FEMBody body(settings);
+		CHECK(body.CreateBoxGrid(Vec3(0, 0, 0), Vec3(0.4f, 0.4f, 0.4f), 2, 2, 2));
+
+		std::stringstream stream;
+		CHECK(ObjectStreamOut::sWriteObject(stream, ObjectStreamOut::EStreamType::Binary, body));
+		FEMBody *restoredPtr = nullptr;
+		CHECK(ObjectStreamIn::sReadObject(stream, restoredPtr));
+		Ref<FEMBody> restored = restoredPtr;
+		CHECK(restored != nullptr);
+		if (restored == nullptr)
+			return;
+		const FEMBody::Settings &rs = restored->GetSettings();
+		CHECK(rs.mCorotational);
+		CHECK(rs.mXPBDVolumeProjection);
+		CHECK_APPROX_EQUAL(rs.mXPBDVolumeComplianceScale, 0.37f, 1e-6f);
+		CHECK_APPROX_EQUAL(rs.mSelfCollisionThickness, 0.21f, 1e-6f);
+		CHECK(restored->GetNumVertices() == body.GetNumVertices());
+		CHECK(restored->GetNumTets() == body.GetNumTets());
+	}
 }
 
 TEST_SUITE("SDFTests")

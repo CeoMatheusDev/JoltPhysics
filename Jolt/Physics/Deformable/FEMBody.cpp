@@ -35,6 +35,10 @@ JPH_IMPLEMENT_SERIALIZABLE_NON_VIRTUAL(FEMBody::Settings)
 	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mBodyBaumgarte)
 	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mBodyMaxRecoveryVelocity)
 	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mRecoverInvertedElements)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mCorotational)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mXPBDVolumeProjection)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mXPBDVolumeComplianceScale)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mSelfCollisionThickness)
 }
 
 JPH_IMPLEMENT_SERIALIZABLE_NON_VIRTUAL(FEMBody::Tet)
@@ -209,10 +213,95 @@ Mat44 FEMBody::ComputeDeformationGradient(uint inTetIndex) const
 	return ds.Multiply3x3(tet.mDmInv);
 }
 
+
+namespace
+{
+	/// Frobenius norm of the upper 3x3 part of a Mat44.
+	float sFrobeniusNorm3(const Mat44 &inM)
+	{
+		float s = 0.0f;
+		for (int c = 0; c < 3; ++c)
+			s += inM.GetColumn3(c).LengthSq();
+		return std::sqrt(s);
+	}
+
+	bool sFinite3x3(const Mat44 &inM)
+	{
+		for (int c = 0; c < 3; ++c)
+		{
+			Vec3 col = inM.GetColumn3(c);
+			if (!std::isfinite(col.GetX()) || !std::isfinite(col.GetY()) || !std::isfinite(col.GetZ()))
+				return false;
+		}
+		return true;
+	}
+
+	/// Polar decomposition F = R·U (R orthogonal, U symmetric positive
+	/// semi-definite stretch) via Higham's scaled Newton iteration.
+	/// Returns false for singular/non-finite F or non-convergence; callers
+	/// fall back to the Neo-Hookean stress in that case.
+	bool sPolarDecomposition(const Mat44 &inF, Mat44 &outR, Mat44 &outU)
+	{
+		float det = inF.GetDeterminant3x3();
+		if (!std::isfinite(det) || std::fabs(det) < 1e-14f || !sFinite3x3(inF))
+			return false;
+		Mat44 FinvT = inF.Inversed3x3().Transposed3x3();
+		if (!sFinite3x3(FinvT))
+			return false;
+		float nF = sFrobeniusNorm3(inF);
+		float nFinvT = sFrobeniusNorm3(FinvT);
+		if (!(nF > 0.0f) || !(nFinvT > 0.0f) || !std::isfinite(nF) || !std::isfinite(nFinvT))
+			return false;
+		// Positive scaling does not change the polar factor.
+		Mat44 X = inF * (1.0f / std::sqrt(nF * nFinvT));
+		for (int iter = 0; iter < 24; ++iter)
+		{
+			Mat44 Xt = X.Inversed3x3().Transposed3x3();
+			if (!sFinite3x3(Xt))
+				return false;
+			Mat44 Xn = (X + Xt) * 0.5f;
+			float diff = sFrobeniusNorm3(Xn - X);
+			X = Xn;
+			if (diff < 1e-7f)
+				break;
+		}
+		// Validate orthogonality of the result.
+		Mat44 XtX = X.Transposed3x3().Multiply3x3(X);
+		if (sFrobeniusNorm3(XtX - Mat44::sIdentity()) > 1e-3f)
+			return false;
+		outR = X;
+		Mat44 U = X.Transposed3x3().Multiply3x3(inF);
+		outU = (U + U.Transposed3x3()) * 0.5f; // symmetrize (numerical hygiene)
+		return sFinite3x3(outU);
+	}
+
+	/// Corotational linear-elasticity stress: P = R·(λ tr(ε) I + 2μ ε) with
+	/// Biot strain ε = U − I from the polar decomposition F = R·U.
+	bool sCorotationalStress(const Mat44 &inF, float inMu, float inLambda, Mat44 &outP)
+	{
+		Mat44 R, U;
+		if (!sPolarDecomposition(inF, R, U))
+			return false;
+		Mat44 I = Mat44::sIdentity();
+		Mat44 eps = U - I;
+		float tr = eps.GetColumn3(0).GetX() + eps.GetColumn3(1).GetY() + eps.GetColumn3(2).GetZ();
+		Mat44 Phat = eps * (2.0f * inMu) + I * (inLambda * tr);
+		outP = R.Multiply3x3(Phat);
+		return sFinite3x3(outP);
+	}
+}
+
 Mat44 FEMBody::ComputeStress(uint inTetIndex) const
 {
 	const Tet &tet = mTets[inTetIndex];
 	Mat44 F = ComputeDeformationGradient(inTetIndex);
+	if (mSettings.mCorotational)
+	{
+		Mat44 P;
+		if (sCorotationalStress(F, tet.mMu, tet.mLambda, P))
+			return P;
+		// Polar decomposition failed (singular F): fall through to Neo-Hookean.
+	}
 	float J = F.GetDeterminant3x3();
 	Mat44 FinvT = F.Inversed3x3().Transposed3x3();
 	// Sanitize non-finite entries (singular F): a NaN here would poison every
@@ -379,7 +468,9 @@ void FEMBody::Substep(float inDt)
 		mPositions[i] = p;
 		mVelocities[i] = v;
 	}
-	// Rigid-body coupling (two-way impulses) and inverted-element recovery.
+	// Hybrid XPBD volumetric projection, then rigid-body coupling
+	// (two-way impulses) and inverted-element recovery.
+	ProjectVolumesXPBD(inDt);
 	if (mPhysicsSystem)
 		CollideNodesWithBodies(inDt);
 	if (mSettings.mRecoverInvertedElements)
@@ -408,6 +499,8 @@ void FEMBody::EnsureBuffers()
 		mPins.resize(n, Pin());
 	if (mInvMass.size() != n)
 		mInvMass.resize(n, 0.0f);
+	if (mProjectionDelta.size() != n)
+		mProjectionDelta.resize(n, Vec3::sZero());
 }
 
 void FEMBody::Step(float inDeltaTime)
@@ -430,6 +523,76 @@ uint FEMBody::GetNumInvertedElements() const
 		if (ComputeDeformationGradient(tIdx).GetDeterminant3x3() <= 0.0f)
 			++count;
 	return count;
+}
+
+float FEMBody::GetCurrentVolume() const
+{
+	float total = 0.0f;
+	for (const Tet &tet : mTets)
+	{
+		Vec3 x0 = mPositions[tet.mIndices[0]];
+		Vec3 e1 = mPositions[tet.mIndices[1]] - x0;
+		Vec3 e2 = mPositions[tet.mIndices[2]] - x0;
+		Vec3 e3 = mPositions[tet.mIndices[3]] - x0;
+		total += e1.Dot(e2.Cross(e3)) / 6.0f;
+	}
+	return total;
+}
+
+void FEMBody::ProjectVolumesXPBD(float inDt)
+{
+	if (!mSettings.mXPBDVolumeProjection || inDt <= 0.0f || mTets.empty())
+		return;
+	const uint n = uint(mPositions.size());
+	if (mProjectionDelta.size() != n)
+		mProjectionDelta.resize(n, Vec3::sZero());
+	for (auto &d : mProjectionDelta)
+		d = Vec3::sZero();
+
+	const float scale = std::max(mSettings.mXPBDVolumeComplianceScale, 0.0f);
+	const float invDt2 = 1.0f / (inDt * inDt);
+
+	for (const Tet &tet : mTets)
+	{
+		const uint i0 = tet.mIndices[0], i1 = tet.mIndices[1], i2 = tet.mIndices[2], i3 = tet.mIndices[3];
+		auto pos = [&](uint i) { return mPositions[i] + mProjectionDelta[i]; };
+		Vec3 x0 = pos(i0);
+		Vec3 e1 = pos(i1) - x0;
+		Vec3 e2 = pos(i2) - x0;
+		Vec3 e3 = pos(i3) - x0;
+		float volume = e1.Dot(e2.Cross(e3)) / 6.0f;
+		// Signed rest volume: sign follows the DmInv determinant (inverse of
+		// the rest edge matrix), magnitude is the stored absolute volume.
+		float restSign = tet.mDmInv.GetDeterminant3x3() >= 0.0f ? 1.0f : -1.0f;
+		float constraint = volume - restSign * tet.mVolume;
+		// Volume gradients: dV/dx1 = (e2 x e3)/6 (cyclic), x0 = -(sum).
+		Vec3 g1 = e2.Cross(e3) / 6.0f;
+		Vec3 g2 = e3.Cross(e1) / 6.0f;
+		Vec3 g3 = e1.Cross(e2) / 6.0f;
+		Vec3 g0 = -(g1 + g2 + g3);
+		auto weight = [&](uint i) { return (mPins[i].mPinned || mInvMass[i] <= 0.0f) ? 0.0f : mInvMass[i]; };
+		float w0 = weight(i0), w1 = weight(i1), w2 = weight(i2), w3 = weight(i3);
+		float kBulk = tet.mLambda + 2.0f * tet.mMu / 3.0f;
+		float alpha = (kBulk > 0.0f) ? scale * tet.mVolume / kBulk : 0.0f;
+		float denom = w0 * g0.LengthSq() + w1 * g1.LengthSq() + w2 * g2.LengthSq() + w3 * g3.LengthSq() + alpha * invDt2;
+		if (!(denom > 1e-20f) || !std::isfinite(denom))
+			continue;
+		float dLambda = -constraint / denom;
+		mProjectionDelta[i0] += g0 * (w0 * dLambda);
+		mProjectionDelta[i1] += g1 * (w1 * dLambda);
+		mProjectionDelta[i2] += g2 * (w2 * dLambda);
+		mProjectionDelta[i3] += g3 * (w3 * dLambda);
+	}
+
+	// Apply corrections and make velocities consistent (v += dx/dt).
+	for (uint i = 0; i < n; ++i)
+	{
+		if (mPins[i].mPinned || mInvMass[i] <= 0.0f)
+			continue;
+		Vec3 d = mProjectionDelta[i];
+		mPositions[i] += d;
+		mVelocities[i] += d / inDt;
+	}
 }
 
 void FEMBody::RecoverInvertedElements()
