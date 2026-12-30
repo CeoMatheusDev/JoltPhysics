@@ -69,10 +69,29 @@ through documented hooks (velocity fields, pin targets, SDF colliders).
 
 - Tetrahedral volume mesh (`SetMesh`, plus `CreateBoxGrid` 6-tet-per-voxel generator).
 - Material: compressible **Neo-Hookean** `P(F) = μ(F − F⁻ᵀ) + λ ln(J)F⁻ᵀ` (Lame
-  parameters from E, ν). Corotational FEM was evaluated and rejected for this cycle
-  because Jolt's `Mat44` has no polar decomposition; Neo-Hookean needs only `F⁻ᵀ`,
-  is stable for moderate/large deformation, and preserves volume well. Documented
-  limitation: stiff materials need small substeps (`mNumSubsteps`).
+  parameters from E, ν), stable for moderate/large deformation and
+  volume-preserving. Documented limitation: stiff materials need small substeps
+  (`mNumSubsteps`).
+- **Corotational linear elasticity** (opt-in, `Settings::mCorotational`, Phase 3.3):
+  F is polar-decomposed per element (Higham scaled Newton iteration) and stress is
+  linear elasticity on the Biot strain in the rotated frame,
+  `P = R(λ tr(ε) I + 2μ ε)`, `ε = U − I`. Objective under rigid rotation (zero
+  stress for pure rotation — verified by test) and robust for large rotations;
+  falls back to Neo-Hookean per element when the decomposition fails on singular F.
+  Cost ~4.7× the Neo-Hookean step on the benchmark scene (polar iteration per
+  element per substep).
+- **Hybrid XPBD volume projection** (opt-in, `Settings::mXPBDVolumeProjection`):
+  after force integration each substep, tet volumes are projected toward rest
+  volumes with one XPBD Gauss-Seidel pass (`C = V − V0`, compliance
+  `α = scale·V0/K_bulk`). Deviatoric response stays with the FEM stress; the
+  projection removes volumetric drift/compression (§ Phase 3.3 test: single-tet
+  expansion held at ~V0 vs ~+10% free expansion).
+- **Vertex self-collision** (opt-in, `Settings::mSelfCollisionThickness` > 0):
+  non-adjacent vertices closer than the thickness are pushed apart positionally
+  each substep (inverse-mass weights, pins immovable) using `ParticleSystem`'s
+  `SpatialHashGrid`; pairs sharing a tet are excluded via a lazily rebuilt
+  adjacency set. Measured overhead ~2.7× even with zero contacts (27-cell probing
+  per vertex per substep).
 - Force assembly `fₐ = −V·P·∇φₐ` (shape gradients = rows of `DmInv`); lumped vertex
   masses from element volumes; semi-implicit Euler + Rayleigh (mass) damping;
   ground-plane and SDF collision with friction/contact damping; pinned vertices
@@ -99,9 +118,8 @@ through documented hooks (velocity fields, pin targets, SDF colliders).
 
 - **Representation choice**: dense uniform grid + trilinear interpolation
   (4 bytes/node, bounded O(1) queries, no allocation after build, thread-safe reads).
-  Sparse/hierarchical grids were evaluated and deferred: for the narrow-band
-  push-out use case (particles/FEM near a surface) dense grids win on simplicity
-  and cache behaviour; memory scaling is the documented trade-off.
+  Narrow-band block storage was added in Phase 3.2 (below) for large worlds;
+  hierarchical/octree storage remains future work.
 - **Generation**: from an analytic SDF lambda (`BuildFromFunction`), from a closed
   triangle mesh (`BuildFromTriangles`: exact closest-point distance +
   ray-parity sign; O(grid × triangles), intended for offline/build-time use), and
@@ -115,14 +133,29 @@ through documented hooks (velocity fields, pin targets, SDF colliders).
   volume/inertia from grid occupancy. Convex↔SDF contact uses support-point iteration
   along −∇SDF (penetration = −min sample, axis = −normalised gradient); ray/shape casts
   march the field minus the caster's bounding radius (exact for sphere casters).
-  Non-convex↔SDF and SDF↔SDF fall back to bounding-sphere approximation (documented).
+  (Non-convex↔SDF and SDF↔SDF gained exact handlers in Phase 3.1, below.)
   Sampling outside the grid is Lipschitz-extended (distance grows beyond the border
   node), which the marching casts rely on. `CollideSoftBodyVertices` and
   `GetSubmergedVolume` (strided, ≤ ~250k samples) are provided for SoftBody/buoyancy
   style use. The field also has versioned binary state (`Save/RestoreBinaryState`,
   fails closed on mismatch).
-- **Remaining work (not claimed)**: exact non-convex↔SDF dispatch and narrow-band/
-  sparse storage for very large worlds.
+- **Exact non-convex dispatch** (Phase 3.1): compound/decorated partners are
+  decomposed per-leaf through `CollideShapeVsShapePerLeaf` (materials/sub-shape
+  IDs preserved exactly); triangle-soup partners (Mesh, HeightField, SoftBody,
+  Plane, user non-convex) are sampled against the field via
+  `Shape::GetTriangles*` (edges subdivided to ~2 cells); SDF↔SDF samples
+  near-surface grid nodes. The convex deepest-point search uses multi-start
+  Frank-Wolfe with line search (pure support jumps miss box face centres).
+- **Narrow-band storage** (Phase 3.2): opt-in via a band width in
+  `BuildFromFunction`/`BuildFromTriangles`/`sCreateSphere`/`sCreateBox`. Only
+  8×8×8 blocks intersecting ±bandWidth of the surface store exact values;
+  other blocks store a sign and `Sample()` saturates to ±bandWidth. Binary
+  state is v2 (band-aware; v1 streams still restore). Measured: 38% of dense
+  bytes at padding 0.4 (band 0.2, cell 0.04), >4× saving at padding 1.6;
+  query cost +~30% (block indirection).
+- `BuildFromTriangles` sign uses a generic non-axis-aligned parity ray
+  (axis-aligned rays on aligned grids systematically hit face diagonals of
+  axis-aligned meshes and flip parity — latent bug fixed in Phase 3.2).
 
 ## Phase 5 — Articulations (`Jolt/Physics/Articulation/ArticulatedSystem`)
 
@@ -196,9 +229,11 @@ cmake --build build --target AdvancedPhysicsBenchmark && ./build/AdvancedPhysics
 | SPH 8000 particles, 4-thread JobSystem | 88.6 ms/step (≈1.6× on 2 vCPUs) |
 | Spatial hash grid (8000 particles): build / neighbour sweep | 0.242 ms/build (1000 cells) / 7.05 ms/sweep (≈26 neighbours/particle) |
 | PBD cloth 32×32 (3906 constraints, 10 iters) | 0.71 ms/step |
-| FEM box 10×10×10 (1331 verts, 6000 tets) | 1.72 ms/step |
-| SDF sphere build (cell 0.04) | 9.0 ms, 7.1 MB grid |
-| SDF sample+gradient | 285 ns/query (200k queries) |
+| FEM box 10×10×10 (1331 verts, 6000 tets) | 2.44 ms/step |
+| FEM box corotational / +self-collision(0.05) | 11.6 / 6.5 ms/step |
+| SDF sphere build (cell 0.04) | 7.9 ms, 7.1 MB grid |
+| SDF sample+gradient | 351 ns/query (200k queries) |
+| SDF narrow-band (0.2): memory / sample+gradient | 2.7 MB (38% of dense) / 450 ns/query |
 | Articulation 30-link chain: dense Jacobian / Featherstone ABA | 0.287 / 0.050 ms/step |
 | Articulation 100-link chain: dense / ABA | 45.3 / 0.140 ms/step |
 | Articulation 200-link chain: dense / ABA | 797 / 0.278 ms/step (O(n³) vs O(n) scaling confirmed) |
@@ -228,8 +263,17 @@ reference numbers.
   and AdvancedSerializationTests (4) from Phases 2.1–2.5, plus
   AdvancedRobustnessTests (4) and three two-way link-collision cases in
   ArticulationABATests (Phase 2.6).
-- Full suite (Debug and Release): **835 test cases, all passing**
-  (Debug 1,045,914 / Release 1,048,727 assertions), no regressions in
+- Phase 3 (advanced collision & deformables): exact non-convex↔SDF dispatch
+  (5 new SDFShapeTests: compound, mesh, SDF↔SDF, plane, compound-body-on-SDF
+  terrain), narrow-band SDF (6 new SDFTests + 1 SDFShape band case: saturated
+  values, >4× memory saving at large padding, triangle builds, binary v2
+  round-trip, v1 compat, invalid-data rejection), FEM corotational stress
+  (objectivity: zero stress under rigid rotation; rigid-spin shape
+  preservation; gravity sag), hybrid XPBD volume projection (single-tet
+  expansion held at V0), FEM self-collision (approaching clusters never
+  interpenetrate; control passes through), settings serialization.
+- Full suite (Debug and Release): **852 test cases, all passing**
+  (Debug 1,047,741 / Release 1,050,166 assertions), no regressions in
   pre-existing tests.
 - Phase 2.5: `ParticleSystem`, `FEMBody`, `SignedDistanceField` and
   `ArticulatedSystem` are `SerializableObject` + `RefTarget` types with RTTI
@@ -262,11 +306,13 @@ Modified: `Jolt/Jolt.cmake` (source list), `UnitTests/UnitTests.cmake`,
 1. GPU particle kernels via existing `ComputeSystem` (+ CUDA/HIP backends) with
    CPU/GPU parity tests and benchmarks (interface ready; only when GPU hardware
    is available to measure).
-2. Exact non-convex↔SDF shape dispatch (currently bounding-sphere fallback)
-   and narrow-band/sparse SDF storage.
-3. FEM: corotational or XPBD-tet hybrid for stiffer materials; self-collision.
-4. Numerical-robustness expansion: degenerate/extreme-input fuzz-style tests
+2. Numerical-robustness expansion: degenerate/extreme-input fuzz-style tests
    (zero/negative masses and radii, singular Jacobians, huge steps) across the
    new systems.
-5. Profiling-driven optimisation (SPH cell-lookup layout first; see benchmark
-   notes) — measured before/after, no speculative rewrites.
+3. Profiling-driven optimisation (SPH cell-lookup layout was done in Phase 2.6;
+   corotational polar iteration and FEM self-collision probing are the next
+   measured candidates) — measured before/after, no speculative rewrites.
+4. FEM warm-started polar decomposition (reuse previous substep's R per tet)
+   to cut the corotational ~4.7× overhead.
+5. Hierarchical/octree SDF storage for very large worlds (narrow-band block
+   storage shipped in Phase 3.2 covers the common case).
