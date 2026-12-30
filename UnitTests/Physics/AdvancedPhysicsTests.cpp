@@ -573,6 +573,54 @@ TEST_SUITE("FEMTests")
 		CHECK(restored->GetNumVertices() == body.GetNumVertices());
 		CHECK(restored->GetNumTets() == body.GetNumTets());
 	}
+
+	TEST_CASE("TestFEMSelfCollision")
+	{
+		auto trackMinDistance = [&](FEMBody &body) {
+			float mn = FLT_MAX;
+			for (uint a = 0; a < 4; ++a)
+				for (uint b = 4; b < 8; ++b)
+					mn = std::min(mn, (body.GetVertexPosition(a) - body.GetVertexPosition(b)).Length());
+			return mn;
+		};
+		auto runScenario = [&](float inThickness, float &outMinDist, bool &outContacted) {
+			FEMBody::Settings settings;
+			settings.mGravity = Vec3::sZero();
+			settings.mRayleighDamping = 0.0f;
+			settings.mSelfCollisionThickness = inThickness;
+			FEMBody body(settings);
+			Array<Vec3> verts = { Vec3(0, 0, 0), Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1),
+			                      Vec3(2.5f, 0, 0), Vec3(3.5f, 0, 0), Vec3(2.5f, 1, 0), Vec3(2.5f, 0, 1) };
+			Array<uint32> indices = { 0, 1, 2, 3, 4, 5, 6, 7 };
+			body.SetMesh(verts, indices);
+			for (uint i = 0; i < 4; ++i)
+				body.SetVertexVelocity(i, Vec3(2, 0, 0));
+			for (uint i = 4; i < 8; ++i)
+				body.SetVertexVelocity(i, Vec3(-2, 0, 0));
+			outMinDist = FLT_MAX;
+			outContacted = false;
+			for (int step = 0; step < 90; ++step)
+			{
+				body.Step(1.0f / 60.0f);
+				outMinDist = std::min(outMinDist, trackMinDistance(body));
+				if (body.GetLastStepSelfCollisionCount() > 0)
+					outContacted = true;
+				for (uint i = 0; i < 8; ++i)
+					CHECK(sAllFinite(body.GetVertexPosition(i)));
+			}
+			CHECK(std::fabs(body.GetCurrentVolume()) > 0.1f); // tets not exploded by adjacency mistakes
+		};
+
+		float minWith = FLT_MAX, minWithout = FLT_MAX;
+		bool contacted = false, contactedOff = false;
+		runScenario(0.3f, minWith, contacted);
+		runScenario(0.0f, minWithout, contactedOff);
+
+		CHECK(contacted);          // self-collision engaged
+		CHECK(!contactedOff);      // diagnostic stays zero when disabled
+		CHECK(minWith > 0.15f);    // never closer than ~thickness (minus per-substep approach)
+		CHECK(minWithout < 0.12f); // control: clusters pass through each other
+	}
 }
 
 TEST_SUITE("SDFTests")

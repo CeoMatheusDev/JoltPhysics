@@ -142,6 +142,33 @@ static void sBenchFEM()
 		body.Step(1.0f / 240.0f);
 	double t1 = sNowMs();
 	printf("FEM box 10x10x10: %u verts, %u tets, %.3f ms/step\n", body.GetNumVertices(), body.GetNumTets(), (t1 - t0) / numSteps);
+
+	// Corotational variant of the same scene (polar decomposition per element).
+	{
+		FEMBody::Settings coroSettings = settings;
+		coroSettings.mCorotational = true;
+		FEMBody coroBody(coroSettings);
+		coroBody.CreateBoxGrid(Vec3(-0.75f, 0.1f, -0.75f), Vec3(0.75f, 1.6f, 0.75f), 10, 10, 10);
+		double c0 = sNowMs();
+		for (int s = 0; s < numSteps; ++s)
+			coroBody.Step(1.0f / 240.0f);
+		double c1 = sNowMs();
+		printf("FEM box 10x10x10 corotational: %.3f ms/step\n", (c1 - c0) / numSteps);
+	}
+
+	// Self-collision variant (vertex thickness 0.05; contacts are rare in this scene,
+	// so this measures grid build + adjacency-filter overhead).
+	{
+		FEMBody::Settings scSettings = settings;
+		scSettings.mSelfCollisionThickness = 0.05f;
+		FEMBody scBody(scSettings);
+		scBody.CreateBoxGrid(Vec3(-0.75f, 0.1f, -0.75f), Vec3(0.75f, 1.6f, 0.75f), 10, 10, 10);
+		double c0 = sNowMs();
+		for (int s = 0; s < numSteps; ++s)
+			scBody.Step(1.0f / 240.0f);
+		double c1 = sNowMs();
+		printf("FEM box 10x10x10 self-collision(0.05): %.3f ms/step (%u corrections last step)\n", (c1 - c0) / numSteps, scBody.GetLastStepSelfCollisionCount());
+	}
 }
 
 static void sBenchSDF()

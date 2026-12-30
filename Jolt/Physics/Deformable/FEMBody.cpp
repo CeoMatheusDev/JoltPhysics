@@ -95,6 +95,7 @@ uint FEMBody::SetMesh(const Array<Vec3> &inVertices, const Array<uint32> &inTetI
 	mInvMass.resize(inVertices.size(), 0.0f);
 	mPins.resize(inVertices.size(), Pin());
 	mTets.clear();
+	mAdjacencyDirty = true; // self-collision adjacency rebuilt lazily
 
 	float mu = 0.0f, lambda = 0.0f;
 	sLameParameters(mSettings.mYoungsModulus, mSettings.mPoissonRatio, mu, lambda);
@@ -471,6 +472,7 @@ void FEMBody::Substep(float inDt)
 	// Hybrid XPBD volumetric projection, then rigid-body coupling
 	// (two-way impulses) and inverted-element recovery.
 	ProjectVolumesXPBD(inDt);
+	ResolveSelfCollisions(inDt);
 	if (mPhysicsSystem)
 		CollideNodesWithBodies(inDt);
 	if (mSettings.mRecoverInvertedElements)
@@ -510,6 +512,7 @@ void FEMBody::Step(float inDeltaTime)
 		return;
 	mLastInvertedCount = 0;
 	mLastBodyContactCount = 0;
+	mLastSelfCollisionCount = 0;
 	uint substeps = std::max(mSettings.mNumSubsteps, 1u);
 	float h = inDeltaTime / float(substeps);
 	for (uint s = 0; s < substeps; ++s)
@@ -593,6 +596,94 @@ void FEMBody::ProjectVolumesXPBD(float inDt)
 		mPositions[i] += d;
 		mVelocities[i] += d / inDt;
 	}
+}
+
+void FEMBody::RebuildAdjacency()
+{
+	mAdjacentPairs.clear();
+	mAdjacentPairs.reserve(mTets.size() * 6);
+	for (const Tet &tet : mTets)
+		for (int a = 0; a < 4; ++a)
+			for (int b = a + 1; b < 4; ++b)
+			{
+				uint32 lo = std::min(tet.mIndices[a], tet.mIndices[b]);
+				uint32 hi = std::max(tet.mIndices[a], tet.mIndices[b]);
+				mAdjacentPairs.push_back((uint64(lo) << 32) | uint64(hi));
+			}
+	std::sort(mAdjacentPairs.begin(), mAdjacentPairs.end());
+	mAdjacentPairs.erase(std::unique(mAdjacentPairs.begin(), mAdjacentPairs.end()), mAdjacentPairs.end());
+	mAdjacencyDirty = false;
+}
+
+bool FEMBody::AreAdjacent(uint inA, uint inB) const
+{
+	uint32 lo = std::min(inA, inB);
+	uint32 hi = std::max(inA, inB);
+	uint64 key = (uint64(lo) << 32) | uint64(hi);
+	return std::binary_search(mAdjacentPairs.begin(), mAdjacentPairs.end(), key);
+}
+
+void FEMBody::ResolveSelfCollisions(float inDt)
+{
+	const float thickness = mSettings.mSelfCollisionThickness;
+	const uint n = uint(mPositions.size());
+	if (!(thickness > 0.0f) || inDt <= 0.0f || n == 0 || mTets.empty())
+		return;
+	if (mAdjacencyDirty)
+		RebuildAdjacency();
+	if (mProjectionDelta.size() != n)
+		mProjectionDelta.resize(n, Vec3::sZero());
+	for (auto &d : mProjectionDelta)
+		d = Vec3::sZero();
+
+	// Grid over the current positions (SoA scratch for SpatialHashGrid).
+	mGridPosX.resize(n);
+	mGridPosY.resize(n);
+	mGridPosZ.resize(n);
+	for (uint i = 0; i < n; ++i)
+	{
+		mGridPosX[i] = mPositions[i].GetX();
+		mGridPosY[i] = mPositions[i].GetY();
+		mGridPosZ[i] = mPositions[i].GetZ();
+	}
+	mSelfGrid.Build(mGridPosX, mGridPosY, mGridPosZ, thickness);
+
+	uint pairCount = 0;
+	for (uint i = 0; i < n; ++i)
+	{
+		const float wi = (mPins[i].mPinned || mInvMass[i] <= 0.0f) ? 0.0f : mInvMass[i];
+		if (wi <= 0.0f)
+			continue;
+		Vec3 pi(mGridPosX[i], mGridPosY[i], mGridPosZ[i]);
+		mSelfGrid.ForEachNeighbor(i, pi, thickness, [&](uint j, Vec3Arg inPj, float inDistSq) {
+			if (j <= i || AreAdjacent(i, j))
+				return;
+			const float wj = (mPins[j].mPinned || mInvMass[j] <= 0.0f) ? 0.0f : mInvMass[j];
+			const float wSum = wi + wj;
+			if (wSum <= 0.0f)
+				return;
+			float dist = std::sqrt(inDistSq);
+			Vec3 delta = pi - inPj;
+			Vec3 normal = dist > 1e-9f ? delta / dist : Vec3::sAxisX();
+			float penetration = thickness - dist;
+			if (penetration <= 0.0f)
+				return;
+			float corr = penetration / wSum;
+			mProjectionDelta[i] += normal * (corr * wi);
+			mProjectionDelta[j] -= normal * (corr * wj);
+			++pairCount;
+		});
+	}
+
+	for (uint i = 0; i < n; ++i)
+	{
+		if (mPins[i].mPinned || mInvMass[i] <= 0.0f)
+			continue;
+		Vec3 d = mProjectionDelta[i];
+		mPositions[i] += d;
+		mVelocities[i] += d / inDt;
+	}
+	mLastSelfCollisionCount += pairCount;
 }
 
 void FEMBody::RecoverInvertedElements()
