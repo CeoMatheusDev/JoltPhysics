@@ -3,6 +3,11 @@
 
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/Articulation/ArticulatedSystem.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <cmath>
 #include <algorithm>
 
@@ -314,29 +319,18 @@ float ArticulatedSystem::GetKineticEnergy() const
 	return 0.5f * ke;
 }
 
-void ArticulatedSystem::Step(float inDeltaTime)
+void ArticulatedSystem::PropagateDynamics(Array<DynLink> &outDyn, Array<Vec3> &outDofAxisWorld, Array<Vec3> &outDofJointWorld) const
 {
-	if (inDeltaTime <= 0.0f || mNumDOFs == 0)
-		return;
+	outDyn.clear();
+	outDyn.resize(mLinks.size());
+	outDofAxisWorld.resize(mNumDOFs); std::fill(outDofAxisWorld.begin(), outDofAxisWorld.end(), Vec3::sZero());
+	outDofJointWorld.resize(mNumDOFs); std::fill(outDofJointWorld.begin(), outDofJointWorld.end(), Vec3::sZero());
 	const uint n = mNumDOFs;
-	// --- Full propagation: FK, per-DOF world axes, bias accelerations ---
-	struct LinkDyn
-	{
-		Mat44				mRot = Mat44::sIdentity();
-		Vec3				mCom = Vec3::sZero();
-		Vec3				mJC = Vec3::sZero();		///< Child-side joint point (world)
-		Vec3				mW = Vec3::sZero();			///< Angular velocity
-		Vec3				mAlphaBias = Vec3::sZero();	///< Bias angular acceleration (qdd = 0)
-		Vec3				mVelCom = Vec3::sZero();
-		Vec3				mAccBiasCom = Vec3::sZero();
-	};
-	Array<LinkDyn> dyn(mLinks.size());
-	Array<Vec3> dofAxisWorld(n, Vec3::sZero());
-	Array<Vec3> dofJointWorld(n, Vec3::sZero());
+	(void)n;
 
 	// Link 0 (base).
-	dyn[0].mRot = Mat44::sIdentity();
-	dyn[0].mCom = Vec3::sZero();
+	outDyn[0].mRot = Mat44::sIdentity();
+	outDyn[0].mCom = Vec3::sZero();
 
 	for (uint i = 1; i < mLinks.size(); ++i)
 	{
@@ -344,7 +338,7 @@ void ArticulatedSystem::Step(float inDeltaTime)
 		int parent = link.mParent;
 		if (parent < 0)
 			continue;
-		const LinkDyn &pd = dyn[parent];
+		const DynLink &pd = outDyn[parent];
 		Vec3 jointParentW = pd.mCom + pd.mRot.Multiply3x3(link.mParentAnchor);
 		int dofStart = mLinkDOFStart[i];
 		bool isPrismatic = link.mJointType == EArticulationJointType::Prismatic;
@@ -366,8 +360,8 @@ void ArticulatedSystem::Step(float inDeltaTime)
 				uint dofIdx = uint(dofStart + s);
 				Vec3 localAxis = isSpherical ? (s == 0 ? Vec3::sAxisX() : (s == 1 ? Vec3::sAxisY() : Vec3::sAxisZ())) : link.mAxis;
 				Vec3 axisW = frameRot.Multiply3x3(localAxis);
-				dofAxisWorld[dofIdx] = axisW;
-				dofJointWorld[dofIdx] = jointParentW; // revolute joint point (child-side computed below, same point)
+				outDofAxisWorld[dofIdx] = axisW;
+				outDofJointWorld[dofIdx] = jointParentW; // revolute joint point (child-side computed below, same point)
 				float qd = mQd[dofIdx];
 				// alpha contribution: wFrame x (axis qd)
 				alphaBias += wFrame.Cross(axisW * qd);
@@ -381,8 +375,8 @@ void ArticulatedSystem::Step(float inDeltaTime)
 		else if (dofStart >= 0 && isPrismatic)
 		{
 			uint dofIdx = uint(dofStart);
-			dofAxisWorld[dofIdx] = pd.mRot.Multiply3x3(link.mAxis);
-			dofJointWorld[dofIdx] = jointParentW;
+			outDofAxisWorld[dofIdx] = pd.mRot.Multiply3x3(link.mAxis);
+			outDofJointWorld[dofIdx] = jointParentW;
 			// w unchanged; alphaBias unchanged (axis rotation handled in acceleration of joint point)
 		}
 		(void)wBeforeJoint; (void)alphaBefore;
@@ -390,43 +384,83 @@ void ArticulatedSystem::Step(float inDeltaTime)
 		Mat44 childRot = sMul3(pd.mRot, jointRot);
 		Vec3 axialOffset = Vec3::sZero();
 		if (isPrismatic && dofStart >= 0)
-			axialOffset = dofAxisWorld[dofStart] * mQ[dofStart];
+			axialOffset = outDofAxisWorld[dofStart] * mQ[dofStart];
 		Vec3 jc = jointParentW + axialOffset; // child-side joint point (world)
 		// For revolute/spherical JC == jointParentW; patch dofJointWorld for Jacobian use.
 		if (dofStart >= 0 && !isPrismatic)
 		{
 			int subCount = isSpherical ? 3 : 1;
 			for (int s = 0; s < subCount; ++s)
-				dofJointWorld[dofStart + s] = jc;
+				outDofJointWorld[dofStart + s] = jc;
 		}
 		Vec3 com = jc - childRot.Multiply3x3(link.mChildAnchor);
 
-		dyn[i].mRot = childRot;
-		dyn[i].mCom = com;
-		dyn[i].mJC = jc;
-		dyn[i].mW = w;
-		dyn[i].mAlphaBias = alphaBias;
+		outDyn[i].mRot = childRot;
+		outDyn[i].mCom = com;
+		outDyn[i].mJC = jc;
+		outDyn[i].mW = w;
+		outDyn[i].mAlphaBias = alphaBias;
 
 		// Velocities.
 		Vec3 velJointParent = pd.mVelCom + pd.mW.Cross(jointParentW - pd.mCom);
 		Vec3 velJC = velJointParent;
 		if (isPrismatic && dofStart >= 0)
-			velJC += dofAxisWorld[dofStart] * mQd[dofStart];
-		dyn[i].mVelCom = velJC + w.Cross(com - jc);
+			velJC += outDofAxisWorld[dofStart] * mQd[dofStart];
+		outDyn[i].mVelCom = velJC + w.Cross(com - jc);
 
 		// Bias accelerations (qdd = 0).
 		Vec3 rPJ = jointParentW - pd.mCom;
 		Vec3 accJointParent = pd.mAccBiasCom + pd.mAlphaBias.Cross(rPJ) + pd.mW.Cross(pd.mW.Cross(rPJ));
 		Vec3 accJC = accJointParent;
 		if (isPrismatic && dofStart >= 0)
-			accJC += pd.mW.Cross(dofAxisWorld[dofStart] * mQd[dofStart]);
+			accJC += pd.mW.Cross(outDofAxisWorld[dofStart] * mQd[dofStart]);
 		Vec3 rJC = com - jc;
-		dyn[i].mAccBiasCom = accJC + alphaBias.Cross(rJC) + w.Cross(w.Cross(rJC));
+		outDyn[i].mAccBiasCom = accJC + alphaBias.Cross(rJC) + w.Cross(w.Cross(rJC));
 	}
 
-	// Refresh public states.
+
+}
+
+void ArticulatedSystem::ComputeGeneralizedForces(Array<float> &outTau) const
+{
+	const uint n = mNumDOFs;
+	outTau = mGeneralizedForces;
+	for (uint k = 0; k < n; ++k)
+	{
+		const ArticulationMotor &motor = mMotors[k];
+		if (motor.mEnabled)
+		{
+			float tq = motor.mStiffness * (motor.mTarget - mQ[k]) - motor.mDamping * mQd[k];
+			tq = Clamp(tq, -motor.mMaxForce, motor.mMaxForce);
+			outTau[k] += tq;
+		}
+		outTau[k] -= motor.mFriction * mQd[k];
+	}
+}
+
+void ArticulatedSystem::Step(float inDeltaTime)
+{
+	if (inDeltaTime <= 0.0f || mNumDOFs == 0)
+		return;
+	const uint n = mNumDOFs;
+
+	// --- Forward propagation shared by both solvers ---
+	Array<DynLink> dyn;
+	Array<Vec3> dofAxisWorld;
+	Array<Vec3> dofJointWorld;
+	PropagateDynamics(dyn, dofAxisWorld, dofJointWorld);
 	UpdateKinematics();
 
+	Array<float> tau;
+	ComputeGeneralizedForces(tau);
+
+	Array<float> qdd;
+	if (mSolver == EArticulationSolver::FeatherstoneABA)
+	{
+		SolveAccelerationsABA(dyn, tau, qdd);
+	}
+	else
+	{
 	// --- Jacobians, mass matrix, bias force ---
 	Array<float> M(n * n, 0.0f);
 	Array<float> h(n, 0.0f);
@@ -438,6 +472,11 @@ void ArticulatedSystem::Step(float inDeltaTime)
 		Vec3 w = dyn[i].mW;
 		Vec3 Iw = sInertiaTimes(link, dyn[i].mRot, w);
 		Vec3 coriolisAng = w.Cross(Iw);
+		// Rotational bias force about COM: I*alpha_bias + w x (I w). (The
+		// I*alpha_bias term was previously missing here, which made the
+		// dense solver disagree with Featherstone ABA whenever a joint's
+		// bias angular acceleration is non-zero, e.g. spherical joints.)
+		Vec3 rotBias = coriolisAng + sInertiaTimes(link, dyn[i].mRot, dyn[i].mAlphaBias);
 		Vec3 linBias = link.mMass * (dyn[i].mAccBiasCom - mGravity);
 		for (uint k = 0; k < n; ++k)
 		{
@@ -447,7 +486,7 @@ void ArticulatedSystem::Step(float inDeltaTime)
 			Vec3 jwK, jvK;
 			if (dofK.mIsPrismatic) { jwK = Vec3::sZero(); jvK = dofAxisWorld[k]; }
 			else { jwK = dofAxisWorld[k]; jvK = dofAxisWorld[k].Cross(com - dofJointWorld[k]); }
-			h[k] += jwK.Dot(coriolisAng) + jvK.Dot(linBias);
+			h[k] += jwK.Dot(rotBias) + jvK.Dot(linBias);
 			for (uint l = 0; l < n; ++l)
 			{
 				const DOFInfo &dofL = mDOFs[l];
@@ -461,36 +500,37 @@ void ArticulatedSystem::Step(float inDeltaTime)
 		}
 	}
 
-	// --- Generalized forces: motors + friction + queued ---
-	Array<float> tau = mGeneralizedForces;
-	for (uint k = 0; k < n; ++k)
-	{
-		const ArticulationMotor &motor = mMotors[k];
-		if (motor.mEnabled)
-		{
-			float tq = motor.mStiffness * (motor.mTarget - mQ[k]) - motor.mDamping * mQd[k];
-			tq = Clamp(tq, -motor.mMaxForce, motor.mMaxForce);
-			tau[k] += tq;
-		}
-		tau[k] -= motor.mFriction * mQd[k];
-	}
 	// RHS = tau - h
 	Array<float> rhs(n);
 	for (uint k = 0; k < n; ++k)
 		rhs[k] = tau[k] - h[k];
 	// Solve M qdd = rhs (copy M since solver destroys it)
 	Array<float> Mwork = M;
-	Array<float> qdd = rhs;
+	qdd = rhs;
 	bool ok = sSolveLinear(Mwork, qdd, n);
 	if (!ok)
 	{
 		for (uint k = 0; k < n; ++k)
 			qdd[k] = 0.0f;
 	}
+	}
+
+	IntegrateAndClampLimits(qdd, inDeltaTime);
+	for (auto &f : mGeneralizedForces)
+		f = 0.0f;
+	mLastLinkContactCount = 0;
+	if (mPhysicsSystem)
+		CollideLinksWithBodies(dyn, dofAxisWorld, dofJointWorld);
+	UpdateKinematics();
+}
+
+void ArticulatedSystem::IntegrateAndClampLimits(const Array<float> &inQdd, float inDeltaTime)
+{
+	const uint n = mNumDOFs;
 	// Semi-implicit integration + joint limits.
 	for (uint k = 0; k < n; ++k)
 	{
-		mQd[k] += qdd[k] * inDeltaTime;
+		mQd[k] += inQdd[k] * inDeltaTime;
 		mQ[k] += mQd[k] * inDeltaTime;
 		const DOFInfo &dof = mDOFs[k];
 		const ArticulatedLink &link = mLinks[dof.mLink];
@@ -502,13 +542,10 @@ void ArticulatedSystem::Step(float inDeltaTime)
 				// Spherical per-axis limits are not separately stored; first-axis limits apply to sub-axis 0 only.
 				lo = -FLT_MAX; hi = FLT_MAX;
 			}
-			if (mQ[k] < lo) { mQ[k] = lo; if (mQd[k] < 0.0f) mQd[k] = 0.0f; }
-			if (mQ[k] > hi) { mQ[k] = hi; if (mQd[k] > 0.0f) mQd[k] = 0.0f; }
+			if (mQ[k] < lo) { mQ[k] = lo; if (mQd[k] < 0.0f) mQd[k] = -mQd[k] * link.mLimitRestitution; }
+			if (mQ[k] > hi) { mQ[k] = hi; if (mQd[k] > 0.0f) mQd[k] = -mQd[k] * link.mLimitRestitution; }
 		}
 	}
-	for (auto &f : mGeneralizedForces)
-		f = 0.0f;
-	UpdateKinematics();
 }
 
 void ArticulatedSystem::ComputeMassMatrix(Array<float> &outMatrix) const
@@ -601,5 +638,492 @@ void ArticulatedSystem::ComputeMassMatrix(Array<float> &outMatrix) const
 		}
 	}
 }
+
+namespace
+{
+	// ----- Small dense 6x6 spatial helpers for Featherstone ABA -----
+	// Spatial vectors are (angular, linear) about each link's COM, expressed in world axes.
+	using SpatialMat6 = Array<float>; // row-major 6x6
+
+	inline float &sAt(SpatialMat6 &m, int r, int c) { return m[size_t(r) * 6 + size_t(c)]; }
+	inline float sAt(const SpatialMat6 &m, int r, int c) { return m[size_t(r) * 6 + size_t(c)]; }
+
+	SpatialMat6 sMul6(const SpatialMat6 &a, const SpatialMat6 &b)
+	{
+		SpatialMat6 c(36, 0.0f);
+		for (int i = 0; i < 6; ++i)
+			for (int k = 0; k < 6; ++k)
+			{
+				float aik = sAt(a, i, k);
+				if (aik == 0.0f)
+					continue;
+				for (int j = 0; j < 6; ++j)
+					c[size_t(i) * 6 + size_t(j)] += aik * sAt(b, k, j);
+			}
+		return c;
+	}
+
+	SpatialMat6 sTranspose6(const SpatialMat6 &a)
+	{
+		SpatialMat6 c(36, 0.0f);
+		for (int i = 0; i < 6; ++i)
+			for (int j = 0; j < 6; ++j)
+				sAt(c, j, i) = sAt(a, i, j);
+		return c;
+	}
+
+	// Rigid motion transfer T_{i->c}: maps spatial motion about COM_i to the motion
+	// about COM_c of a point rigidly attached to link i. d = com_c - com_i.
+	// (w, v_i) -> (w, v_i + w x d) = (w, v_i - skew(d) w)
+	SpatialMat6 sTransferMatrix(Vec3Arg inD)
+	{
+		SpatialMat6 t(36, 0.0f);
+		for (int i = 0; i < 3; ++i)
+		{
+			sAt(t, i, i) = 1.0f;
+			sAt(t, i + 3, i + 3) = 1.0f;
+		}
+		// -skew(d) rows 3..5, cols 0..2: skew(d) = [[0,-dz,dy],[dz,0,-dx],[-dy,dx,0]]
+		float dx = inD.GetX(), dy = inD.GetY(), dz = inD.GetZ();
+		sAt(t, 3, 1) = dz;  sAt(t, 3, 2) = -dy;
+		sAt(t, 4, 0) = -dz; sAt(t, 4, 2) = dx;
+		sAt(t, 5, 0) = dy;  sAt(t, 5, 1) = -dx;
+		return t;
+	}
+
+	// Body spatial inertia about COM in world axes: blkdiag(R diag(I) R^T, m I).
+	SpatialMat6 sBodyInertia(const ArticulatedLink &inLink, Mat44Arg inRot)
+	{
+		SpatialMat6 m(36, 0.0f);
+		float cols[3][3];
+		for (int a = 0; a < 3; ++a)
+		{
+			Vec3 c = inRot.GetColumn3(a);
+			cols[a][0] = c.GetX(); cols[a][1] = c.GetY(); cols[a][2] = c.GetZ();
+		}
+		float diag[3] = { inLink.mInertiaDiagonal.GetX(), inLink.mInertiaDiagonal.GetY(), inLink.mInertiaDiagonal.GetZ() };
+		for (int a = 0; a < 3; ++a)
+			for (int i = 0; i < 3; ++i)
+				for (int j = 0; j < 3; ++j)
+					sAt(m, i, j) += diag[a] * cols[a][i] * cols[a][j];
+		for (int i = 0; i < 3; ++i)
+			sAt(m, i + 3, i + 3) = inLink.mMass;
+		return m;
+	}
+}
+
+void ArticulatedSystem::SolveAccelerationsABA(const Array<DynLink> &inDyn, const Array<float> &inTau, Array<float> &outQdd) const
+{
+	const uint numLinks = uint(mLinks.size());
+	const uint n = mNumDOFs;
+	outQdd.resize(n); std::fill(outQdd.begin(), outQdd.end(), 0.0f);
+	if (numLinks == 0 || n == 0)
+		return;
+
+	// Children lists (links are added parent-before-child, so indices are topological).
+	Array<Array<uint>> children(numLinks);
+	for (uint i = 1; i < numLinks; ++i)
+		if (mLinks[i].mParent >= 0)
+			children[uint(mLinks[i].mParent)].push_back(i);
+
+	// Spatial motion subspace S_i per link: 6 x ndof (row-major [row * ndof + col]), filled below.
+	Array<Array<float>> subspace(numLinks);
+	Array<uint> dofCount(numLinks, 0);
+	for (uint i = 1; i < numLinks; ++i)
+	{
+		if (mLinkDOFStart[i] < 0)
+			continue;
+		dofCount[i] = (mLinks[i].mJointType == EArticulationJointType::Spherical) ? 3 : 1;
+	}
+	// NOTE: per-DOF world axes/joint points are not stored in DynLink; the caller
+	// (Step) computed them in PropagateDynamics. To keep this solver self-contained
+	// and const-correct we recompute them here with a zero-velocity FK pass, exactly
+	// like ComputeMassMatrix does (axes depend only on q, not on qd).
+	Array<Vec3> dofAxisWorld(n, Vec3::sZero());
+	Array<Vec3> dofJointWorld(n, Vec3::sZero());
+	{
+		Array<Mat44> linkRot(numLinks, Mat44::sIdentity());
+		Array<Vec3> linkCom(numLinks, Vec3::sZero());
+		for (uint i = 1; i < numLinks; ++i)
+		{
+			const ArticulatedLink &link = mLinks[i];
+			int parent = link.mParent;
+			if (parent < 0)
+				continue;
+			Mat44 parentRot = linkRot[uint(parent)];
+			Vec3 jointParentW = linkCom[uint(parent)] + parentRot.Multiply3x3(link.mParentAnchor);
+			int dofStart = mLinkDOFStart[i];
+			Mat44 jointRot = Mat44::sIdentity();
+			Mat44 frameRot = parentRot;
+			if (dofStart >= 0 && link.mJointType != EArticulationJointType::Prismatic)
+			{
+				uint subCount = link.mJointType == EArticulationJointType::Spherical ? 3 : 1;
+				for (uint s = 0; s < subCount; ++s)
+				{
+					uint dofIdx = uint(dofStart) + s;
+					Vec3 localAxis = link.mJointType == EArticulationJointType::Spherical
+						? (s == 0 ? Vec3::sAxisX() : (s == 1 ? Vec3::sAxisY() : Vec3::sAxisZ())) : link.mAxis;
+					dofAxisWorld[dofIdx] = frameRot.Multiply3x3(localAxis);
+					dofJointWorld[dofIdx] = jointParentW;
+					Mat44 subRot = Mat44::sRotation(localAxis, mQ[dofIdx]);
+					jointRot = jointRot.Multiply3x3(subRot);
+					frameRot = frameRot.Multiply3x3(subRot);
+				}
+			}
+			else if (dofStart >= 0 && link.mJointType == EArticulationJointType::Prismatic)
+			{
+				dofAxisWorld[uint(dofStart)] = parentRot.Multiply3x3(link.mAxis);
+			}
+			Mat44 childRot = parentRot.Multiply3x3(jointRot);
+			Vec3 axialOffset = Vec3::sZero();
+			if (link.mJointType == EArticulationJointType::Prismatic && dofStart >= 0)
+				axialOffset = dofAxisWorld[uint(dofStart)] * mQ[uint(dofStart)];
+			Vec3 jc = jointParentW + axialOffset;
+			if (dofStart >= 0)
+			{
+				uint subCount = link.mJointType == EArticulationJointType::Spherical ? 3 : 1;
+				for (uint s = 0; s < subCount; ++s)
+					dofJointWorld[uint(dofStart) + s] = jc;
+			}
+			linkRot[i] = childRot;
+			linkCom[i] = jc - childRot.Multiply3x3(link.mChildAnchor);
+		}
+		// Fill motion subspaces now that axes are known.
+		for (uint i = 1; i < numLinks; ++i)
+		{
+			uint nd = dofCount[i];
+			if (nd == 0)
+				continue;
+			int start = mLinkDOFStart[i];
+			subspace[i].resize(6 * nd, 0.0f);
+			for (uint k = 0; k < nd; ++k)
+			{
+				uint dofIdx = uint(start) + k;
+				Vec3 ang = Vec3::sZero();
+				Vec3 lin = Vec3::sZero();
+				if (mDOFs[dofIdx].mIsPrismatic)
+				{
+					lin = dofAxisWorld[dofIdx];
+				}
+				else
+				{
+					ang = dofAxisWorld[dofIdx];
+					lin = ang.Cross(inDyn[i].mCom - dofJointWorld[dofIdx]);
+				}
+				subspace[i][size_t(0) * nd + k] = ang.GetX();
+				subspace[i][size_t(1) * nd + k] = ang.GetY();
+				subspace[i][size_t(2) * nd + k] = ang.GetZ();
+				subspace[i][size_t(3) * nd + k] = lin.GetX();
+				subspace[i][size_t(4) * nd + k] = lin.GetY();
+				subspace[i][size_t(5) * nd + k] = lin.GetZ();
+			}
+		}
+	}
+
+	auto mulMatVec6 = [](const SpatialMat6 &m, const float *v, float *out) {
+		for (int i = 0; i < 6; ++i)
+		{
+			float s = 0.0f;
+			for (int j = 0; j < 6; ++j)
+				s += sAt(m, i, j) * v[j];
+			out[i] = s;
+		}
+	};
+
+	// --- Backward pass: articulated inertias IA_i and bias forces pA_i ---
+	// Condensed subtree equation: IA_i * (a_i - a_i^bias) + pA_i = F_i^above,
+	// with pA_i^(0) = I_i a_i^bias + (w x I w, 0)_i - (0, m_i g).
+	Array<SpatialMat6> articulatedInertia(numLinks);
+	Array<Array<float>> biasForce(numLinks); // 6-vectors
+	// Per-link forward-pass data computed in backward pass.
+	Array<Array<float>> jointD(numLinks);     // D_c = S^T IA S (nd x nd), empty for fixed links
+	Array<Array<float>> jointStIA(numLinks);  // W_c = S^T IA_c (nd x 6)
+	Array<Array<float>> jointStP(numLinks);   // S^T pA_c (nd)
+
+	for (uint i = 0; i < numLinks; ++i)
+	{
+		articulatedInertia[i].resize(36); std::fill(articulatedInertia[i].begin(), articulatedInertia[i].end(), 0.0f);
+		biasForce[i].resize(6); std::fill(biasForce[i].begin(), biasForce[i].end(), 0.0f);
+		if (i == 0)
+			continue; // fixed base: no own inertia/bias
+		const ArticulatedLink &link = mLinks[i];
+		articulatedInertia[i] = sBodyInertia(link, inDyn[i].mRot);
+		// I_i * a_i^bias
+		float aBias[6] = { inDyn[i].mAlphaBias.GetX(), inDyn[i].mAlphaBias.GetY(), inDyn[i].mAlphaBias.GetZ(),
+			inDyn[i].mAccBiasCom.GetX(), inDyn[i].mAccBiasCom.GetY(), inDyn[i].mAccBiasCom.GetZ() };
+		float ia[6];
+		mulMatVec6(articulatedInertia[i], aBias, ia);
+		Vec3 iw = sInertiaTimes(link, inDyn[i].mRot, inDyn[i].mW);
+		Vec3 coriolis = inDyn[i].mW.Cross(iw);
+		biasForce[i][0] = ia[0] + coriolis.GetX();
+		biasForce[i][1] = ia[1] + coriolis.GetY();
+		biasForce[i][2] = ia[2] + coriolis.GetZ();
+		biasForce[i][3] = ia[3] - link.mMass * mGravity.GetX();
+		biasForce[i][4] = ia[4] - link.mMass * mGravity.GetY();
+		biasForce[i][5] = ia[5] - link.mMass * mGravity.GetZ();
+	}
+
+	for (uint ii = numLinks; ii-- > 0;)
+	{
+		uint i = ii;
+		for (uint c : children[i])
+		{
+			Vec3 d = inDyn[c].mCom - inDyn[i].mCom;
+			SpatialMat6 t = sTransferMatrix(d);          // T_{i->c}
+			SpatialMat6 tTransposed = sTranspose6(t);    // G = T^T (force transfer c -> i)
+			SpatialMat6 &iaC = articulatedInertia[c];
+			const Array<float> &pC = biasForce[c];
+			uint nd = dofCount[c];
+
+			if (nd == 0)
+			{
+				// Fixed joint: rigidly merge child subtree.
+				SpatialMat6 merged = sMul6(sMul6(tTransposed, iaC), t);
+				for (int k = 0; k < 36; ++k)
+					articulatedInertia[i][size_t(k)] += merged[size_t(k)];
+				for (int r = 0; r < 6; ++r)
+				{
+					float s = 0.0f;
+					for (int col = 0; col < 6; ++col)
+						s += sAt(tTransposed, r, col) * pC[size_t(col)];
+					biasForce[i][size_t(r)] += s;
+				}
+				continue;
+			}
+
+			const Array<float> &S = subspace[c];
+			auto sAtS = [&](int r, uint col) { return S[size_t(r) * nd + col]; };
+			// U = IA_c S (6 x nd), D = S^T U (nd x nd), W = S^T IA_c (nd x 6)
+			Array<float> U(6 * nd, 0.0f);
+			for (uint col = 0; col < nd; ++col)
+				for (int r = 0; r < 6; ++r)
+				{
+					float s = 0.0f;
+					for (int k = 0; k < 6; ++k)
+						s += sAt(iaC, r, k) * sAtS(k, col);
+					U[size_t(r) * nd + col] = s;
+				}
+			Array<float> Dmat(nd * nd, 0.0f);
+			for (uint a = 0; a < nd; ++a)
+				for (uint b = 0; b < nd; ++b)
+				{
+					float s = 0.0f;
+					for (int r = 0; r < 6; ++r)
+						s += sAtS(r, a) * U[size_t(r) * nd + b];
+					Dmat[a * nd + b] = s;
+				}
+			Array<float> W(nd * 6, 0.0f);
+			for (uint a = 0; a < nd; ++a)
+				for (int col = 0; col < 6; ++col)
+				{
+					float s = 0.0f;
+					for (int r = 0; r < 6; ++r)
+						s += sAtS(r, a) * sAt(iaC, r, col);
+					W[a * 6 + size_t(col)] = s;
+				}
+			// StP = S^T pA_c
+			Array<float> StP(nd, 0.0f);
+			for (uint a = 0; a < nd; ++a)
+			{
+				float s = 0.0f;
+				for (int r = 0; r < 6; ++r)
+					s += sAtS(r, a) * pC[size_t(r)];
+				StP[a] = s;
+			}
+			jointD[c] = Dmat;
+			jointStIA[c] = W;
+			jointStP[c] = StP;
+
+			// Solve D * X = U^T (nd x 6) and D * tvec = tau_c - StP.
+			int start = mLinkDOFStart[c];
+			Array<float> rhsT(nd);
+			for (uint a = 0; a < nd; ++a)
+				rhsT[a] = inTau[uint(start) + a] - StP[a];
+			Array<float> Dwork = Dmat;
+			Array<float> tvec = rhsT;
+			bool okT = sSolveLinear(Dwork, tvec, nd);
+			if (!okT)
+			{
+				tvec.resize(nd);
+				std::fill(tvec.begin(), tvec.end(), 0.0f);
+			}
+			// X stored as nd x 6 row-major: solve per column of U^T.
+			Array<float> X(nd * 6, 0.0f);
+			for (int col = 0; col < 6; ++col)
+			{
+				Array<float> Dw = Dmat;
+				Array<float> rhs(nd);
+				for (uint a = 0; a < nd; ++a)
+					rhs[a] = U[size_t(col) * nd + a]; // (U^T)[a][col] = U[col][a]
+				sSolveLinear(Dw, rhs, nd);
+				for (uint a = 0; a < nd; ++a)
+					X[a * 6 + size_t(col)] = rhs[a];
+			}
+			// Correction = IA_c - U * X  (6x6). Note U*D^{-1}*U^T = U * X since X = D^{-1} U^T.
+			SpatialMat6 correction = iaC;
+			for (int r = 0; r < 6; ++r)
+				for (int col = 0; col < 6; ++col)
+				{
+					float s = 0.0f;
+					for (uint a = 0; a < nd; ++a)
+						s += U[size_t(r) * nd + a] * X[a * 6 + size_t(col)];
+					sAt(correction, r, col) -= s;
+				}
+			SpatialMat6 merged = sMul6(sMul6(tTransposed, correction), t);
+			for (int k = 0; k < 36; ++k)
+				articulatedInertia[i][size_t(k)] += merged[size_t(k)];
+
+			// pA_i += G * (pA_c + U * tvec)
+			float adjustment[6];
+			for (int r = 0; r < 6; ++r)
+			{
+				float s = pC[size_t(r)];
+				for (uint a = 0; a < nd; ++a)
+					s += U[size_t(r) * nd + a] * tvec[a];
+				adjustment[r] = s;
+			}
+			for (int r = 0; r < 6; ++r)
+			{
+				float s = 0.0f;
+				for (int col = 0; col < 6; ++col)
+					s += sAt(tTransposed, r, col) * adjustment[col];
+				biasForce[i][size_t(r)] += s;
+			}
+		}
+	}
+
+	// --- Forward pass: qdd by substitution, top-down (parents have smaller indices) ---
+	Array<Array<float>> deltaA(numLinks); // per link: a_i - a_i^bias (6-vectors)
+	for (uint i = 0; i < numLinks; ++i)
+	{
+		deltaA[i].resize(6);
+		std::fill(deltaA[i].begin(), deltaA[i].end(), 0.0f);
+	}
+	for (uint i = 1; i < numLinks; ++i)
+	{
+		int parent = mLinks[i].mParent;
+		if (parent < 0)
+			continue;
+		Vec3 d = inDyn[i].mCom - inDyn[uint(parent)].mCom;
+		SpatialMat6 t = sTransferMatrix(d);
+		float parentDelta[6];
+		for (int r = 0; r < 6; ++r)
+			parentDelta[r] = deltaA[uint(parent)][size_t(r)];
+		float tDelta[6];
+		mulMatVec6(t, parentDelta, tDelta);
+		uint nd = dofCount[i];
+		float qddLink[3] = { 0.0f, 0.0f, 0.0f };
+		if (nd > 0)
+		{
+			int start = mLinkDOFStart[i];
+			Array<float> rhs(nd);
+			for (uint a = 0; a < nd; ++a)
+			{
+				float s = 0.0f;
+				for (int col = 0; col < 6; ++col)
+					s += jointStIA[i][a * 6 + size_t(col)] * tDelta[col];
+				rhs[a] = inTau[uint(start) + a] - jointStP[i][a] - s;
+			}
+			Array<float> Dw = jointD[i];
+			bool ok = sSolveLinear(Dw, rhs, nd);
+			if (!ok)
+			{
+				rhs.resize(nd);
+				std::fill(rhs.begin(), rhs.end(), 0.0f);
+			}
+			for (uint a = 0; a < nd; ++a)
+			{
+				qddLink[a] = rhs[a];
+				outQdd[uint(start) + a] = rhs[a];
+			}
+		}
+		// deltaA_i = T * deltaA_parent + S * qdd_i
+		for (int r = 0; r < 6; ++r)
+			deltaA[i][size_t(r)] = tDelta[r];
+		if (nd > 0)
+		{
+			const Array<float> &S = subspace[i];
+			for (uint a = 0; a < nd; ++a)
+				for (int r = 0; r < 6; ++r)
+					deltaA[i][size_t(r)] += S[size_t(r) * nd + a] * qddLink[a];
+		}
+	}
+}
+
+void ArticulatedSystem::CollideLinksWithBodies(const Array<DynLink> &inDyn, const Array<Vec3> &inDofAxisWorld, const Array<Vec3> &inDofJointWorld)
+{
+	if (!mPhysicsSystem || mLinks.empty())
+		return;
+	if (!mLinkQuerySphere)
+		mLinkQuerySphere = new SphereShape(1.0f);
+	const NarrowPhaseQuery &query = mPhysicsSystem->GetNarrowPhaseQuery();
+	const BroadPhaseLayerFilter defaultBPFilter;
+	const ObjectLayerFilter defaultObjectFilter;
+	const BodyFilter defaultBodyFilter;
+	const ShapeFilter defaultShapeFilter;
+	const BroadPhaseLayerFilter &bpFilter = mBroadPhaseLayerFilter ? *mBroadPhaseLayerFilter : defaultBPFilter;
+	const ObjectLayerFilter &objectFilter = mObjectLayerFilter ? *mObjectLayerFilter : defaultObjectFilter;
+	const BodyFilter &bodyFilter = mBodyFilter ? *mBodyFilter : defaultBodyFilter;
+	const ShapeFilter &shapeFilter = mShapeFilter ? *mShapeFilter : defaultShapeFilter;
+	CollideShapeSettings collideSettings;
+	collideSettings.mMaxSeparationDistance = 0.0f;
+	collideSettings.mCollectFacesMode = ECollectFacesMode::CollectFaces;
+	AllHitCollisionCollector<CollideShapeCollector> collector;
+
+	for (uint i = 1; i < mLinks.size(); ++i)
+	{
+		const ArticulatedLink &link = mLinks[i];
+		if (link.mCollisionRadius <= 0.0f)
+			continue;
+		Vec3 center = inDyn[i].mCom + inDyn[i].mRot.Multiply3x3(link.mCollisionSphereCenter);
+		collector.Reset();
+		query.CollideShape(mLinkQuerySphere, Vec3::sReplicate(link.mCollisionRadius), RMat44::sTranslation(RVec3(center)), collideSettings, RVec3::sZero(), collector, bpFilter, objectFilter, bodyFilter, shapeFilter);
+		for (const CollideShapeResult &hit : collector.mHits)
+		{
+			if (hit.mPenetrationDepth <= 0.0f)
+				continue;
+			Vec3 axis = hit.mPenetrationAxis;
+			float axisLength = axis.Length();
+			if (axisLength < 1e-8f)
+				continue;
+			Vec3 normal = -axis / axisLength; // from body toward the link point
+			Vec3 point = hit.mContactPointOn1;
+			// Jacobian row (normal-projected) for ancestor-or-self DOFs of link i.
+			float row[64];
+			uint n = mNumDOFs;
+			if (n > 64)
+				continue; // stack scratch guard; systems above 64 DOFs skip link collision projection
+			float jjT = 0.0f;
+			for (uint k = 0; k < n; ++k)
+			{
+				row[k] = 0.0f;
+				const DOFInfo &dof = mDOFs[k];
+				if (!DescendantOrSelf(i, dof.mLink))
+					continue;
+				Vec3 jv = dof.mIsPrismatic ? inDofAxisWorld[k] : inDofAxisWorld[k].Cross(point - inDofJointWorld[k]);
+				row[k] = normal.Dot(jv);
+				jjT += row[k] * row[k];
+			}
+			if (jjT < 1e-12f)
+				continue;
+			// Generalized position projection: move the contact point along +normal.
+			float corr = hit.mPenetrationDepth * 0.5f / jjT;
+			for (uint k = 0; k < n; ++k)
+				mQ[k] += row[k] * corr;
+			// Velocity projection: remove approaching normal velocity (with restitution).
+			float vn = 0.0f;
+			for (uint k = 0; k < n; ++k)
+				vn += row[k] * mQd[k];
+			if (vn < 0.0f)
+			{
+				float impulse = -vn * (1.0f + mLinkCollisionRestitution) / jjT;
+				for (uint k = 0; k < n; ++k)
+					mQd[k] += row[k] * impulse;
+			}
+			++mLastLinkContactCount;
+		}
+	}
+}
+
 
 JPH_NAMESPACE_END

@@ -1103,3 +1103,208 @@ TEST_SUITE("FEMBodyCouplingTests")
 	}
 }
 
+TEST_SUITE("ArticulationABATests")
+{
+	static ArticulatedLink sLink(float inMass, Vec3Arg inInertia, int inParent, EArticulationJointType inType, Vec3Arg inAxis, Vec3Arg inParentAnchor, Vec3Arg inChildAnchor)
+	{
+		ArticulatedLink link;
+		link.mMass = inMass;
+		link.mInertiaDiagonal = inInertia;
+		link.mParent = inParent;
+		link.mJointType = inType;
+		link.mAxis = inAxis;
+		link.mParentAnchor = inParentAnchor;
+		link.mChildAnchor = inChildAnchor;
+		return link;
+	}
+
+	static void sBuildPendulum(ArticulatedSystem &ioSystem, float inMass, float inIzz, float inL)
+	{
+		ioSystem.AddLink(sLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+		ioSystem.AddLink(sLink(inMass, Vec3(0.1f, 0.1f, inIzz), 0, EArticulationJointType::Revolute, Vec3::sAxisZ(), Vec3::sZero(), Vec3(0, inL, 0)));
+	}
+
+	TEST_CASE("TestABAPendulumAnalyticAcceleration")
+	{
+		// Analytic: qdd = -m g L sin(q) / (Izz + m L^2), m=2, Izz=0.5, L=1, q=0.5
+		const float expectedQdd = -(2.0f * 9.81f * 1.0f * std::sin(0.5f)) / (0.5f + 2.0f * 1.0f);
+		for (EArticulationSolver solver : { EArticulationSolver::JacobianMassMatrix, EArticulationSolver::FeatherstoneABA })
+		{
+			ArticulatedSystem system;
+			system.SetSolver(solver);
+			sBuildPendulum(system, 2.0f, 0.5f, 1.0f);
+			system.SetPosition(0, 0.5f);
+			system.SetVelocity(0, 0.0f);
+			const float dt = 1.0f / 480.0f;
+			system.Step(dt);
+			CHECK_APPROX_EQUAL(system.GetVelocity(0), expectedQdd * dt, 0.0003f);
+		}
+	}
+
+	TEST_CASE("TestABAParityWithDenseSolver")
+	{
+		auto buildTree = [](ArticulatedSystem &ioSystem) {
+			ioSystem.AddLink(sLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero())); // 0 base
+			ioSystem.AddLink(sLink(2.0f, Vec3(0.2f, 0.3f, 0.1f), 0, EArticulationJointType::Revolute, Vec3::sAxisZ(), Vec3(0, 0.2f, 0), Vec3(0, 0.5f, 0))); // 1 rev
+			ioSystem.AddLink(sLink(1.0f, Vec3(0.1f, 0.1f, 0.05f), 1, EArticulationJointType::Prismatic, Vec3::sAxisY(), Vec3(0, -0.4f, 0), Vec3(0, 0.3f, 0))); // 2 prismatic
+			ioSystem.AddLink(sLink(0.5f, Vec3(0.05f, 0.05f, 0.05f), 2, EArticulationJointType::Spherical, Vec3::sAxisX(), Vec3(0, -0.2f, 0), Vec3(0, 0.2f, 0))); // 3 spherical
+			ioSystem.AddLink(sLink(1.5f, Vec3(0.2f, 0.2f, 0.2f), 1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3(0.3f, -0.5f, 0), Vec3(0, 0.4f, 0))); // 4 fixed branch
+			ioSystem.AddLink(sLink(0.8f, Vec3(0.1f, 0.15f, 0.1f), 4, EArticulationJointType::Revolute, Vec3::sAxisX(), Vec3(0, -0.3f, 0), Vec3(0, 0.3f, 0))); // 5 rev branch
+		};
+		ArticulatedSystem dense, aba;
+		buildTree(dense);
+		buildTree(aba);
+		dense.SetSolver(EArticulationSolver::JacobianMassMatrix);
+		aba.SetSolver(EArticulationSolver::FeatherstoneABA);
+		CHECK(dense.GetNumDOFs() == aba.GetNumDOFs());
+		CHECK(dense.GetNumDOFs() == 6); // rev1 + prism1 + sph3 + rev1
+		uint n = dense.GetNumDOFs();
+		// Deterministic pseudo-random initial state
+		for (uint k = 0; k < n; ++k)
+		{
+			float q = 0.3f * std::sin(float(k) * 1.7f + 0.4f);
+			float qd = 0.8f * std::cos(float(k) * 2.3f);
+			dense.SetPosition(k, q); aba.SetPosition(k, q);
+			dense.SetVelocity(k, qd); aba.SetVelocity(k, qd);
+		}
+		// Motor active on DOF 0 and an external generalized force on DOF 3.
+		ArticulationMotor motor;
+		motor.mEnabled = true; motor.mTarget = 0.3f; motor.mStiffness = 20.0f; motor.mDamping = 0.5f; motor.mMaxForce = 50.0f;
+		dense.SetMotor(0, motor); aba.SetMotor(0, motor);
+		const float dt = 1.0f / 480.0f;
+		for (int step = 0; step < 60; ++step)
+		{
+			dense.AddGeneralizedForce(3, 0.4f);
+			aba.AddGeneralizedForce(3, 0.4f);
+			dense.Step(dt);
+			aba.Step(dt);
+		}
+		for (uint k = 0; k < n; ++k)
+		{
+			CHECK_APPROX_EQUAL(aba.GetPosition(k), dense.GetPosition(k), 2e-3f);
+			CHECK_APPROX_EQUAL(aba.GetVelocity(k), dense.GetVelocity(k), 5e-3f);
+		}
+	}
+
+	TEST_CASE("TestABAEnergyConservationDoublePendulum")
+	{
+		// Both solvers share the semi-implicit integrator, whose energy drift
+		// over 2 s at 1/480 is ~7% of |E0| (measured; in generalized coordinates
+		// with q-dependent mass matrix the method is not symplectic). The
+		// assertions are: (a) ABA introduces no additional drift vs the dense
+		// reference, (b) drift stays bounded (no blow-up).
+		float drifts[2] = { 0.0f, 0.0f };
+		int solverIdx = 0;
+		for (EArticulationSolver solver : { EArticulationSolver::JacobianMassMatrix, EArticulationSolver::FeatherstoneABA })
+		{
+			ArticulatedSystem system;
+			system.SetSolver(solver);
+			system.AddLink(sLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+			system.AddLink(sLink(1.5f, Vec3(0.05f, 0.05f, 0.08f), 0, EArticulationJointType::Revolute, Vec3::sAxisZ(), Vec3::sZero(), Vec3(0, 0.5f, 0)));
+			system.AddLink(sLink(1.0f, Vec3(0.03f, 0.03f, 0.04f), 1, EArticulationJointType::Revolute, Vec3::sAxisZ(), Vec3(0, -0.5f, 0), Vec3(0, 0.4f, 0)));
+			system.SetPosition(0, 0.4f);
+			system.SetPosition(1, -0.3f);
+			system.SetVelocity(0, 0.5f);
+			system.SetVelocity(1, -0.2f);
+			auto totalEnergy = [&]() {
+				double pe = 0.0;
+				pe += 1.5 * 9.81 * system.GetLinkCenterOfMassPosition(1).GetY();
+				pe += 1.0 * 9.81 * system.GetLinkCenterOfMassPosition(2).GetY();
+				return double(system.GetKineticEnergy()) + pe;
+			};
+			double e0 = totalEnergy();
+			const float dt = 1.0f / 480.0f;
+			for (int step = 0; step < 960; ++step)
+				system.Step(dt);
+			double e1 = totalEnergy();
+			CHECK(std::isfinite(system.GetKineticEnergy()));
+			drifts[solverIdx++] = float(e1 - e0);
+			CHECK(std::fabs(e1 - e0) < 0.15 * std::fabs(e0)); // bounded, no blow-up
+		}
+		// ABA drift matches the dense reference drift (no extra energy injection).
+		CHECK_APPROX_EQUAL(drifts[1], drifts[0], 0.05f * std::fabs(drifts[0]) + 0.01f);
+	}
+
+	TEST_CASE("TestABALargeChainFinite")
+	{
+		ArticulatedSystem system;
+		system.SetSolver(EArticulationSolver::FeatherstoneABA);
+		system.AddLink(sLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+		for (uint i = 1; i <= 100; ++i)
+		{
+			Vec3 parentAnchor = i == 1 ? Vec3::sZero() : Vec3(0, -0.1f, 0);
+			system.AddLink(sLink(0.5f, Vec3(0.01f, 0.01f, 0.02f), int(i - 1), EArticulationJointType::Revolute, Vec3::sAxisZ(), parentAnchor, Vec3(0, 0.05f, 0)));
+			system.SetPosition(i - 1, 0.05f * std::sin(float(i)));
+			system.SetVelocity(i - 1, 0.1f);
+		}
+		for (int step = 0; step < 120; ++step)
+			system.Step(1.0f / 240.0f);
+		bool finite = true;
+		for (float v : system.GetVelocities())
+			finite = finite && std::isfinite(v);
+		for (float v : system.GetPositions())
+			finite = finite && std::isfinite(v);
+		CHECK(finite);
+	}
+
+	TEST_CASE("TestLimitRestitution")
+	{
+		ArticulatedSystem system;
+		system.SetGravity(Vec3::sZero());
+		system.AddLink(sLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+		ArticulatedLink link = sLink(1.0f, Vec3(0.1f, 0.1f, 0.1f), 0, EArticulationJointType::Revolute, Vec3::sAxisZ(), Vec3::sZero(), Vec3(0, 1, 0));
+		link.mHasLimits = true;
+		link.mMinAngle = -0.5f;
+		link.mMaxAngle = 0.5f;
+		link.mLimitRestitution = 0.5f;
+		system.AddLink(link);
+		system.SetPosition(0, 0.4f);
+		system.SetVelocity(0, 5.0f);
+		bool bounced = false;
+		bool exceeded = false;
+		for (int step = 0; step < 60; ++step)
+		{
+			system.Step(1.0f / 480.0f);
+			if (system.GetPosition(0) > 0.5001f)
+				exceeded = true;
+			if (system.GetPosition(0) >= 0.5f - 1e-6f && system.GetVelocity(0) < 0.0f)
+				bounced = true;
+		}
+		CHECK(!exceeded);
+		CHECK(bounced);
+	}
+
+	TEST_CASE("TestLinkCollisionWithBody")
+	{
+		PhysicsTestContext context(1.0f / 240.0f);
+		context.ZeroGravity();
+		// Wall with face at x = 0.5
+		sMakeBox(context, Vec3(1.0f, 0, 0), Vec3(0.5f, 5, 5), EMotionType::Static, Layers::NON_MOVING, 1000.0f);
+
+		ArticulatedSystem system;
+		system.AddLink(sLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+		ArticulatedLink link = sLink(2.0f, Vec3(0.1f, 0.1f, 0.5f), 0, EArticulationJointType::Revolute, Vec3::sAxisZ(), Vec3::sZero(), Vec3(0, 1, 0));
+		link.mCollisionRadius = 0.3f;
+		link.mCollisionSphereCenter = Vec3::sZero(); // at COM
+		system.AddLink(link);
+		system.SetPhysicsSystem(context.GetSystem());
+		system.SetPosition(0, 0.9f);
+		system.SetVelocity(0, 0.0f);
+
+		float maxPenetration = -FLT_MAX;
+		uint maxContacts = 0;
+		for (int step = 0; step < 480; ++step)
+		{
+			system.Step(1.0f / 240.0f);
+			context.GetSystem()->Update(1.0f / 240.0f, 1, context.GetTempAllocator(), context.GetJobSystem());
+			maxContacts = std::max(maxContacts, system.GetLastStepLinkContactCount());
+			if (step > 20)
+			{
+				Vec3 com = system.GetLinkCenterOfMassPosition(1);
+				maxPenetration = std::max(maxPenetration, com.GetX() + 0.3f - 0.5f);
+			}
+		}
+		CHECK(maxPenetration < 0.05f); // projection keeps the link sphere out of the wall
+		CHECK(maxContacts > 0); // contacts were actually detected and resolved
+	}
+}

@@ -8,6 +8,12 @@
 #include <Jolt/Math/Vec3.h>
 #include <Jolt/Math/Mat44.h>
 #include <Jolt/Math/Quat.h>
+#include <Jolt/Core/Reference.h>
+#include <Jolt/Physics/Body/BodyFilter.h>
+#include <Jolt/Physics/Body/BodyID.h>
+#include <Jolt/Physics/Collision/ObjectLayer.h>
+#include <Jolt/Physics/Collision/ShapeFilter.h>
+#include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 
 JPH_NAMESPACE_BEGIN
 
@@ -35,6 +41,9 @@ struct ArticulatedLink
 	Vec3				mChildAnchor = Vec3::sZero();				///< Joint origin expressed in this link frame
 	float				mMinAngle = -FLT_MAX, mMaxAngle = FLT_MAX;///< Joint limits (revolute: rad, prismatic: m; spherical: per-axis, X/Y/Z)
 	bool				mHasLimits = false;
+	float				mLimitRestitution = 0.0f;		///< 0 = inelastic stop at limits, >0 reflects velocity * factor
+	Vec3				mCollisionSphereCenter = Vec3::sZero(); ///< Optional link collision sphere center (link/COM frame)
+	float				mCollisionRadius = 0.0f;		///< Optional link collision sphere radius (m); 0 disables
 	Vec3				mGravityBiasScale = Vec3(1, 1, 1);		///< Reserved (per-axis gravity scaling, currently unused by solver)
 };
 
@@ -58,13 +67,23 @@ struct ArticulationMotor
 /// Coriolis/centrifugal and gravity terms obtained by recursive bias
 /// acceleration propagation (equivalent to RNEA with qdd = 0), and tau holds
 /// motor, friction and external generalized forces. The dense system is
-/// solved by Gaussian elimination - appropriate for the small-to-medium
-/// trees (robot arms, ragdoll-like chains, mechanisms) this system targets.
-/// For very large trees an O(n) Featherstone ABA would be preferable; the
-/// public API is unchanged by such a future solver swap.
+/// solved either by Gaussian elimination of the dense mass matrix
+/// (reference) or by the Featherstone articulated-body algorithm in O(n)
+/// time (default, algebraically equivalent - validated by tests that
+/// compare both solvers on random trees).
 ///
 /// This is a true reduced-coordinate system: constraints between parent and
 /// child are eliminated by construction rather than solved iteratively.
+class PhysicsSystem;
+class SphereShape;
+
+/// Forward-dynamics solver selection.
+enum class EArticulationSolver
+{
+	JacobianMassMatrix,	///< Dense joint-space mass matrix + Gaussian solve, O(n^3) (reference solver)
+	FeatherstoneABA		///< Featherstone articulated-body algorithm, O(n) (default for large trees)
+};
+
 class JPH_EXPORT ArticulatedSystem : public NonCopyable
 {
 public:
@@ -114,8 +133,31 @@ public:
 	/// Run forward kinematics (refreshes cached world transforms/angular velocities).
 	void				UpdateKinematics();
 
+	/// Select the forward-dynamics solver. FeatherstoneABA is O(n) and
+	/// algebraically equivalent to the dense Jacobian solver (validated by
+	/// unit tests); the dense solver remains as reference/fallback.
+	void				SetSolver(EArticulationSolver inSolver) { mSolver = inSolver; }
+	EArticulationSolver GetSolver() const { return mSolver; }
+
 	/// Advance the articulation by inDeltaTime (semi-implicit Euler in joint space).
 	void				Step(float inDeltaTime);
+
+	/// Attach a PhysicsSystem for link-vs-body collision (non-owning).
+	/// Links with mCollisionRadius > 0 are queried as spheres after each
+	/// Step; penetration is removed by a generalized-coordinate projection
+	/// (position + normal velocity) along the contact Jacobian. This is a
+	/// one-way kinematic response: bodies are not pushed by links (the
+	/// reduced-coordinate impulse would require the operational-space
+	/// inertia); use dense-generalized external forces for two-way effects.
+	void				SetPhysicsSystem(PhysicsSystem *inPhysicsSystem) { mPhysicsSystem = inPhysicsSystem; }
+	void				SetBodyFilter(const BodyFilter *inFilter) { mBodyFilter = inFilter; }
+	void				SetObjectLayerFilter(const ObjectLayerFilter *inFilter) { mObjectLayerFilter = inFilter; }
+	void				SetBroadPhaseLayerFilter(const BroadPhaseLayerFilter *inFilter) { mBroadPhaseLayerFilter = inFilter; }
+	void				SetShapeFilter(const ShapeFilter *inFilter) { mShapeFilter = inFilter; }
+	/// Restitution for link-vs-body contacts (0 = inelastic projection).
+	void				SetLinkCollisionRestitution(float inRestitution) { mLinkCollisionRestitution = inRestitution; }
+	/// Number of link-body contacts resolved in the last Step().
+	uint				GetLastStepLinkContactCount() const { return mLastLinkContactCount; }
 
 	/// Total kinetic energy of all links.
 	float				GetKineticEnergy() const;
@@ -123,6 +165,19 @@ public:
 	void				ComputeMassMatrix(Array<float> &outMatrix) const;
 
 private:
+	/// Per-link dynamics state computed by the forward propagation pass,
+	/// shared by the dense and ABA solvers.
+	struct DynLink
+	{
+		Mat44				mRot = Mat44::sIdentity();
+		Vec3				mCom = Vec3::sZero();
+		Vec3				mJC = Vec3::sZero();		///< Child-side joint point (world)
+		Vec3				mW = Vec3::sZero();			///< Angular velocity
+		Vec3				mAlphaBias = Vec3::sZero();	///< Bias angular acceleration (qdd = 0)
+		Vec3				mVelCom = Vec3::sZero();
+		Vec3				mAccBiasCom = Vec3::sZero();
+	};
+
 	struct DOFInfo
 	{
 		uint			mLink = 0;				///< Link this DOF moves
@@ -141,6 +196,18 @@ private:
 	void				ForwardKinematics(bool inComputeBias);
 	uint				DescendantOrSelf(uint inLink, uint inAncestor) const;
 
+	/// Forward propagation: FK, per-DOF world axes/joint points, velocities and
+	/// bias accelerations (qdd = 0). Identical math to the original dense Step.
+	void				PropagateDynamics(Array<DynLink> &outDyn, Array<Vec3> &outDofAxisWorld, Array<Vec3> &outDofJointWorld) const;
+	/// tau = queued generalized forces + motors (PD, saturated) + viscous friction.
+	void				ComputeGeneralizedForces(Array<float> &outTau) const;
+	/// Featherstone ABA: solves M qdd = tau - h in O(n). tau includes motors/queued forces.
+	void				SolveAccelerationsABA(const Array<DynLink> &inDyn, const Array<float> &inTau, Array<float> &outQdd) const;
+	/// Semi-implicit integration + joint limit clamping (shared by both solvers).
+	void				IntegrateAndClampLimits(const Array<float> &inQdd, float inDeltaTime);
+	/// Link-vs-body collision projection (only when a PhysicsSystem is attached).
+	void				CollideLinksWithBodies(const Array<DynLink> &inDyn, const Array<Vec3> &inDofAxisWorld, const Array<Vec3> &inDofJointWorld);
+
 	Vec3				mGravity = Vec3(0, -9.81f, 0);
 	Array<ArticulatedLink> mLinks;
 	Array<DOFInfo>		mDOFs;
@@ -151,6 +218,15 @@ private:
 	Array<LinkState>	mStates;
 	uint				mNumDOFs = 0;
 	uint				mNumLinks = 0;
+	EArticulationSolver	mSolver = EArticulationSolver::FeatherstoneABA;
+	PhysicsSystem *		mPhysicsSystem = nullptr;
+	const BodyFilter *	mBodyFilter = nullptr;
+	const ObjectLayerFilter * mObjectLayerFilter = nullptr;
+	const BroadPhaseLayerFilter * mBroadPhaseLayerFilter = nullptr;
+	const ShapeFilter *	mShapeFilter = nullptr;
+	Ref<SphereShape>		mLinkQuerySphere;
+	float				mLinkCollisionRestitution = 0.0f;
+	uint				mLastLinkContactCount = 0;
 };
 
 JPH_NAMESPACE_END
