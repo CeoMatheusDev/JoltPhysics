@@ -110,10 +110,11 @@ private:
 /// Collision with the world is handled by:
 ///  - a list of oriented planes (normal, offset) with friction/restitution, and
 ///  - a list of SignedDistanceField colliders (push-out along the SDF gradient),
-/// which together support non-convex obstacles. Rigid-body coupling is
-/// provided through AddForce/AddVelocity at an offset point of a body and the
-/// two-way helpers ApplyParticleImpulseToBody (see cpp) - callers typically
-/// sample Body velocities at particle positions via SetExternalVelocityField.
+/// which together support non-convex obstacles. Two-way rigid-body
+/// coupling (momentum-conserving impulses in both directions) is provided
+/// by ParticleBodyCoupler, which queries this system against a
+/// PhysicsSystem's narrowphase; callers may additionally sample body
+/// velocities via SetVelocityField.
 class JPH_EXPORT ParticleSystem : public NonCopyable
 {
 public:

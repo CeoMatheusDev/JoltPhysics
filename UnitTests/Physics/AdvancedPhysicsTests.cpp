@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: MIT
 
 #include "UnitTestFramework.h"
+#include "PhysicsTestContext.h"
 #include <Jolt/Physics/Particles/ParticleSystem.h>
 #include <Jolt/Physics/Particles/ParticleComputeBackend.h>
 #include <Jolt/Physics/Deformable/FEMBody.h>
 #include <Jolt/Physics/SDF/SignedDistanceField.h>
 #include <Jolt/Physics/Articulation/ArticulatedSystem.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Physics/Particles/ParticleBodyCoupler.h>
 #include <Jolt/Physics/Collision/Shape/SDFShape.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Body/BodyLockInterface.h>
+#include <Jolt/Physics/Body/MotionProperties.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/CollisionDispatch.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
@@ -722,6 +727,241 @@ TEST_SUITE("SDFShapeTests")
 		CHECK(restored.IsValid());
 		CHECK_APPROX_EQUAL(restored.Sample(Vec3::sZero()), -2.0f, 0.12f);
 		CHECK_APPROX_EQUAL(restored.Sample(Vec3(3, 0, 0)), 1.0f, 0.12f);
+	}
+}
+
+static float sBodyMass(PhysicsSystem *inSystem, BodyID inBodyID)
+{
+	const BodyLockInterface &lock = inSystem->GetBodyLockInterface();
+	BodyLockRead l(lock, inBodyID);
+	const Body &body = l.GetBody();
+	return 1.0f / body.GetMotionPropertiesUnchecked()->GetInverseMassUnchecked();
+}
+
+static BodyID sMakeBox(PhysicsTestContext &inContext, Vec3Arg inPos, Vec3Arg inHalfExtent, EMotionType inMotionType, ObjectLayer inLayer, float inMass, float inFriction = 0.5f)
+{
+	BodyCreationSettings settings(new BoxShape(inHalfExtent), RVec3(inPos), Quat::sIdentity(), inMotionType, inLayer);
+	settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+	settings.mMassPropertiesOverride.mMass = inMass;
+	settings.mFriction = inFriction;
+	settings.mLinearDamping = 0.0f;
+	settings.mAngularDamping = 0.0f;
+	settings.mAllowSleeping = false;
+	return inContext.CreateBody(settings, EActivation::Activate).GetID();
+}
+
+TEST_SUITE("ParticleBodyCouplingTests")
+{
+	TEST_CASE("TestMomentumConservationInelastic")
+	{
+		PhysicsTestContext context(1.0f / 60.0f);
+		context.ZeroGravity();
+		BodyID boxID = sMakeBox(context, Vec3::sZero(), Vec3::sReplicate(0.5f), EMotionType::Dynamic, Layers::MOVING, 5.0f);
+		float boxMass = sBodyMass(context.GetSystem(), boxID);
+		CHECK_APPROX_EQUAL(boxMass, 5.0f, 1e-3f);
+
+		ParticleSystem particles;
+		particles.GetSettings().mGravity = Vec3::sZero();
+		particles.GetSettings().mDamping = 0.0f; // no velocity damping: momentum bookkeeping must be exact
+		particles.AddParticle(Vec3(-3, 0, 0), Vec3(3, 0, 0), 2.0f, 0.25f); // momentum x = 6
+
+		ParticleBodyCoupler coupler;
+		coupler.Init(&particles, context.GetSystem());
+		coupler.GetSettings().mRestitution = 0.0f;
+
+		const float dt = 1.0f / 60.0f;
+		for (int step = 0; step < 120; ++step)
+		{
+			coupler.Step(dt);
+			context.GetSystem()->Update(dt, 1, context.GetTempAllocator(), context.GetJobSystem());
+		}
+		Vec3 boxVel = context.GetBodyInterface().GetLinearVelocity(boxID);
+		Vec3 particleVel = particles.GetVelocity(0);
+		float totalMomentum = 2.0f * particleVel.GetX() + boxMass * boxVel.GetX();
+		CHECK_APPROX_EQUAL(totalMomentum, 6.0f, 0.05f);
+		CHECK(boxVel.GetX() > 0.5f); // box was pushed forward
+		CHECK(particleVel.GetX() < 1.3f); // inelastic: particle slowed toward common velocity 6/7
+		// Particle must not be inside the box
+		Vec3 boxPos = Vec3(context.GetBodyInterface().GetPosition(boxID));
+		CHECK(particles.GetPosition(0).GetX() < boxPos.GetX() - 0.5f - 0.25f + 0.05f);
+	}
+
+	TEST_CASE("TestRestitutionEnergy")
+	{
+		PhysicsTestContext context(1.0f / 60.0f);
+		context.ZeroGravity();
+		BodyID boxID = sMakeBox(context, Vec3::sZero(), Vec3::sReplicate(0.5f), EMotionType::Dynamic, Layers::MOVING, 5.0f);
+
+		ParticleSystem particles;
+		particles.GetSettings().mGravity = Vec3::sZero();
+		particles.GetSettings().mDamping = 0.0f; // no velocity damping: momentum bookkeeping must be exact
+		particles.AddParticle(Vec3(-3, 0, 0), Vec3(3, 0, 0), 2.0f, 0.25f);
+
+		ParticleBodyCoupler coupler;
+		coupler.Init(&particles, context.GetSystem());
+		coupler.GetSettings().mRestitution = 1.0f;
+		coupler.GetSettings().mFriction = 0.0f;
+
+		const float dt = 1.0f / 60.0f;
+		for (int step = 0; step < 120; ++step)
+		{
+			coupler.Step(dt);
+			context.GetSystem()->Update(dt, 1, context.GetTempAllocator(), context.GetJobSystem());
+		}
+		Vec3 boxVel = context.GetBodyInterface().GetLinearVelocity(boxID);
+		Vec3 particleVel = particles.GetVelocity(0);
+		float momentum = 2.0f * particleVel.GetX() + 5.0f * boxVel.GetX();
+		CHECK_APPROX_EQUAL(momentum, 6.0f, 0.1f);
+		float ke = 0.5f * 2.0f * particleVel.LengthSq() + 0.5f * 5.0f * boxVel.LengthSq();
+		CHECK_APPROX_EQUAL(ke, 9.0f, 1.5f); // elastic: KE preserved (initial 0.5*2*9)
+		CHECK(particleVel.GetX() < 0.0f); // particle rebounded
+	}
+
+	TEST_CASE("TestRestingParticleOnStaticBox")
+	{
+		PhysicsTestContext context(1.0f / 240.0f);
+		BodyID groundID = sMakeBox(context, Vec3(0, 0.5f, 0), Vec3(5, 0.5f, 5), EMotionType::Static, Layers::NON_MOVING, 1000.0f);
+		(void)groundID;
+
+		ParticleSystem particles; // gravity -9.81 default
+		particles.AddParticle(Vec3(0, 2.5f, 0), Vec3::sZero(), 1.0f, 0.1f);
+
+		ParticleBodyCoupler coupler;
+		coupler.Init(&particles, context.GetSystem());
+
+		const float dt = 1.0f / 240.0f;
+		for (int step = 0; step < 480; ++step)
+		{
+			coupler.Step(dt);
+			context.GetSystem()->Update(dt, 1, context.GetTempAllocator(), context.GetJobSystem());
+		}
+		Vec3 pos = particles.GetPosition(0);
+		Vec3 vel = particles.GetVelocity(0);
+		CHECK(pos.GetY() > 1.07f); // resting on top (y=1) + radius 0.1 - slop
+		CHECK(pos.GetY() < 1.16f);
+		CHECK(vel.Length() < 0.1f);
+		CHECK(coupler.GetNumContacts() > 0);
+	}
+
+	TEST_CASE("TestFrictionDecaysTangentialVelocity")
+	{
+		auto runScenario = [](float inCouplerFriction) {
+			PhysicsTestContext context(1.0f / 120.0f);
+			sMakeBox(context, Vec3(0, 0.5f, 0), Vec3(10, 0.5f, 10), EMotionType::Static, Layers::NON_MOVING, 1000.0f, 0.8f);
+			ParticleSystem particles;
+			particles.AddParticle(Vec3(0, 1.1f, 0), Vec3(5, 0, 0), 1.0f, 0.1f);
+			ParticleBodyCoupler coupler;
+			coupler.Init(&particles, context.GetSystem());
+			coupler.GetSettings().mFriction = inCouplerFriction;
+			const float dt = 1.0f / 120.0f;
+			for (int step = 0; step < 240; ++step)
+			{
+				coupler.Step(dt);
+				context.GetSystem()->Update(dt, 1, context.GetTempAllocator(), context.GetJobSystem());
+			}
+			return particles.GetVelocity(0).GetX();
+		};
+		float withFriction = runScenario(0.8f);
+		float withoutFriction = runScenario(0.0f);
+		CHECK(withFriction < 0.5f); // mu*g stops it in ~0.64 s
+		CHECK(withoutFriction > 4.5f); // frictionless slide keeps velocity
+	}
+
+	TEST_CASE("TestBodyFilterExcludesBody")
+	{
+		PhysicsTestContext context(1.0f / 60.0f);
+		context.ZeroGravity();
+		BodyID boxID = sMakeBox(context, Vec3::sZero(), Vec3::sReplicate(0.5f), EMotionType::Dynamic, Layers::MOVING, 5.0f);
+
+		ParticleSystem particles;
+		particles.GetSettings().mGravity = Vec3::sZero();
+		particles.GetSettings().mDamping = 0.0f; // no velocity damping: momentum bookkeeping must be exact
+		particles.AddParticle(Vec3(-3, 0, 0), Vec3(3, 0, 0), 2.0f, 0.25f);
+
+		ParticleBodyCoupler coupler;
+		coupler.Init(&particles, context.GetSystem());
+		IgnoreSingleBodyFilter filter(boxID);
+		coupler.SetBodyFilter(&filter);
+
+		const float dt = 1.0f / 60.0f;
+		for (int step = 0; step < 120; ++step)
+		{
+			coupler.Step(dt);
+			context.GetSystem()->Update(dt, 1, context.GetTempAllocator(), context.GetJobSystem());
+		}
+		CHECK(particles.GetPosition(0).GetX() > 1.5f); // passed through the box
+		CHECK(context.GetBodyInterface().GetLinearVelocity(boxID).Length() < 1e-4f);
+	}
+
+	TEST_CASE("TestStaticParticlePushesDynamicBox")
+	{
+		PhysicsTestContext context(1.0f / 60.0f);
+		context.ZeroGravity();
+		BodyID boxID = sMakeBox(context, Vec3(-3, 0, 0), Vec3::sReplicate(0.5f), EMotionType::Dynamic, Layers::MOVING, 2.0f);
+		context.GetBodyInterface().SetLinearVelocity(boxID, Vec3(4, 0, 0));
+
+		ParticleSystem particles;
+		particles.GetSettings().mGravity = Vec3::sZero();
+		particles.GetSettings().mDamping = 0.0f; // no velocity damping: momentum bookkeeping must be exact
+		particles.AddParticle(Vec3::sZero(), Vec3::sZero(), 1e9f, 0.5f); // effectively pinned
+
+		ParticleBodyCoupler coupler;
+		coupler.Init(&particles, context.GetSystem());
+		coupler.GetSettings().mRestitution = 1.0f;
+
+		const float dt = 1.0f / 60.0f;
+		for (int step = 0; step < 90; ++step)
+		{
+			coupler.Step(dt);
+			context.GetSystem()->Update(dt, 1, context.GetTempAllocator(), context.GetJobSystem());
+		}
+		Vec3 boxVel = context.GetBodyInterface().GetLinearVelocity(boxID);
+		CHECK(boxVel.GetX() < -2.5f); // elastically rebounded off the pinned particle
+		CHECK(particles.GetVelocity(0).Length() < 1e-3f);
+	}
+
+	TEST_CASE("TestMultithreadedDeterminism")
+	{
+		auto runScenario = [](JobSystem *inJobSystem) {
+			PhysicsTestContext context(1.0f / 60.0f);
+			context.ZeroGravity();
+			sMakeBox(context, Vec3(2, 0, 0), Vec3(0.5f, 5, 5), EMotionType::Static, Layers::NON_MOVING, 1000.0f);
+			ParticleSystem particles;
+			particles.GetSettings().mGravity = Vec3::sZero();
+		particles.GetSettings().mDamping = 0.0f; // no velocity damping: momentum bookkeeping must be exact
+			for (uint i = 0; i < 512; ++i)
+			{
+				float x = -2.0f + 0.05f * float(i % 13);
+				float y = -1.5f + 0.08f * float((i / 13) % 20);
+				float z = -1.5f + 0.08f * float(i / 260);
+				float speed = 1.0f + 0.01f * float(i % 7);
+				particles.AddParticle(Vec3(x, y, z), Vec3(speed, 0.1f * float(i % 3), 0), 1.0f, 0.05f + 0.004f * float(i % 5));
+			}
+			ParticleBodyCoupler coupler;
+			coupler.Init(&particles, context.GetSystem());
+			const float dt = 1.0f / 60.0f;
+			for (int step = 0; step < 60; ++step)
+				coupler.Step(dt, inJobSystem);
+			Array<Vec3> positions;
+			Array<Vec3> velocities;
+			positions.reserve(512);
+			velocities.reserve(512);
+			for (uint i = 0; i < 512; ++i)
+			{
+				positions.push_back(particles.GetPosition(i));
+				velocities.push_back(particles.GetVelocity(i));
+			}
+			return std::make_pair(positions, velocities);
+		};
+		auto sequential = runScenario(nullptr);
+		JobSystemThreadPool pool;
+		pool.Init(1024, 8, 4);
+		auto parallel = runScenario(&pool);
+		bool identical = true;
+		for (uint i = 0; i < 512; ++i)
+			if (sequential.first[i] != parallel.first[i] || sequential.second[i] != parallel.second[i])
+				identical = false;
+		CHECK(identical);
 	}
 }
 
