@@ -4,7 +4,6 @@
 #pragma once
 
 #include <Jolt/Core/Array.h>
-#include <Jolt/Core/UnorderedMap.h>
 #include <Jolt/Core/HashTable.h>
 #include <functional>
 #include <Jolt/Core/NonCopyable.h>
@@ -29,8 +28,12 @@ enum class EParticleMode
 
 /// Spatial hash grid for neighbour search. Rebuilt every step; storage is
 /// reused across steps (no per-step heap allocation in steady state).
-/// Cell indices are hashed to 64-bit keys and stored in a Jolt UnorderedMap
-/// mapping a cell to a contiguous range in a sorted index buffer.
+/// Cell indices are hashed to 64-bit keys; particles are grouped by cell
+/// with an LSD radix sort and cells are addressed through a flat
+/// open-addressing table (cell key -> contiguous range in the sorted index
+/// buffer). Neighbour iteration dominates SPH/DEM step cost, so the lookup
+/// path avoids hash-map pointer chasing: one probe typically suffices at
+/// the maintained load factor (<= 0.5).
 class JPH_EXPORT SpatialHashGrid : public NonCopyable
 {
 public:
@@ -46,7 +49,7 @@ public:
 	template <typename TFunc>
 	inline void			ForEachNeighbor(uint inIndex, Vec3Arg inPos, float inRadius, TFunc &&inFunc) const
 	{
-		if (mCellSize <= 0.0f || mEntries.empty())
+		if (mCellSize <= 0.0f || mEntries.empty() || mTableRanges.empty())
 			return;
 		float r2 = inRadius * inRadius;
 		int cx = int(std::floor(inPos.GetX() / mCellSize));
@@ -57,10 +60,13 @@ public:
 		for (int dx = -1; dx <= 1; ++dx)
 		{
 			uint64 key = HashCell(cx + dx, cy + dy, cz + dz);
-			auto it = mCellMap.find(key);
-			if (it == mCellMap.end())
+			uint slot = uint((key ^ (key >> 32)) & uint64(mTableMask));
+			while (mTableRanges[slot].mCount != 0 && mTableKeys[slot] != key)
+				slot = (slot + 1) & mTableMask;
+			if (mTableRanges[slot].mCount == 0)
 				continue;
-			for (uint k = it->second.mStart; k < it->second.mStart + it->second.mCount; ++k)
+			const CellRange &range = mTableRanges[slot];
+			for (uint k = range.mStart; k < range.mStart + range.mCount; ++k)
 			{
 				uint j = mEntries[k];
 				if (j == inIndex)
@@ -74,7 +80,7 @@ public:
 	}
 
 	float				GetCellSize() const { return mCellSize; }
-	uint				GetNumCells() const { return uint(mCellMap.size()); }
+	uint				GetNumCells() const { return mNumCells; }
 
 private:
 	struct CellRange { uint mStart = 0; uint mCount = 0; };
@@ -97,7 +103,15 @@ private:
 	const float *		mPosZ = nullptr;
 	float				mCellSize = 0.0f;
 	Array<uint>			mEntries;					///< Particle indices grouped by cell
-	UnorderedMap<uint64, CellRange> mCellMap;		///< Cell hash -> range in mEntries
+	uint				mNumCells = 0;
+	// Flat open-addressing cell table (power-of-two capacity, load <= 0.5;
+	// a slot is empty iff its range count is 0).
+	Array<uint64>		mTableKeys;
+	Array<CellRange>	mTableRanges;
+	uint				mTableMask = 0;
+	// Radix-sort scratch (reused across builds).
+	struct KeyIndex { uint64 mKey; uint mIndex; };
+	Array<KeyIndex>	mSortA, mSortB;
 };
 
 /// A standalone particle simulation system (PBD / SPH / DEM).

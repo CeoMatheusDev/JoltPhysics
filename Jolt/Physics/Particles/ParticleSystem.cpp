@@ -83,44 +83,79 @@ void SpatialHashGrid::Build(const Array<float> &inPosX, const Array<float> &inPo
 	mPosX = inPosX.data();
 	mPosY = inPosY.data();
 	mPosZ = inPosZ.data();
-	mCellMap.clear();
 	mEntries.clear();
+	mNumCells = 0;
 	uint n = uint(inPosX.size());
 	if (n == 0 || inCellSize <= 0.0f)
 		return;
+
+	// Per-particle cell keys.
+	mSortA.resize(n);
+	for (uint i = 0; i < n; ++i)
+	{
+		int cx = int(std::floor(inPosX[i] / inCellSize));
+		int cy = int(std::floor(inPosY[i] / inCellSize));
+		int cz = int(std::floor(inPosZ[i] / inCellSize));
+		mSortA[i] = { HashCell(cx, cy, cz), i };
+	}
+
+	// LSD radix sort by key (8 passes of 8 bits), ping-ponging buffers;
+	// an even pass count leaves the result in mSortA.
+	mSortB.resize(n);
+	for (int pass = 0; pass < 8; ++pass)
+	{
+		Array<KeyIndex> &src = (pass % 2 == 0) ? mSortA : mSortB;
+		Array<KeyIndex> &dst = (pass % 2 == 0) ? mSortB : mSortA;
+		const int shift = pass * 8;
+		uint counts[256] = {};
+		for (const KeyIndex &p : src)
+			++counts[(p.mKey >> shift) & 0xFF];
+		uint cursor = 0;
+		for (uint &c : counts)
+		{
+			uint run = c;
+			c = cursor;
+			cursor += run;
+		}
+		for (const KeyIndex &p : src)
+			dst[counts[(p.mKey >> shift) & 0xFF]++] = p;
+	}
+
+	// Count cell runs.
+	uint numCells = 1;
+	for (uint i = 1; i < n; ++i)
+		if (mSortA[i].mKey != mSortA[i - 1].mKey)
+			++numCells;
+	mNumCells = numCells;
+
+	// Size the open-addressing table (power of two, load <= 0.5) and clear it.
+	uint capacity = 16;
+	while (capacity < 2 * numCells)
+		capacity <<= 1;
+	if (capacity != uint(mTableRanges.size()))
+	{
+		mTableRanges.resize(capacity);
+		mTableKeys.resize(capacity);
+	}
+	mTableMask = capacity - 1;
+	std::fill(mTableRanges.begin(), mTableRanges.end(), CellRange());
+
+	// Emit grouped indices and insert one table entry per cell run.
 	mEntries.resize(n);
-	// Bucket by cell using counting sort over hashed cells.
-	// First pass: count per cell in a temporary map.
-	using MapT = UnorderedMap<uint64, uint>;
-	MapT counts;
-	counts.reserve(n * 2);
+	uint runStart = 0;
 	for (uint i = 0; i < n; ++i)
 	{
-		int cx = int(std::floor(inPosX[i] / inCellSize));
-		int cy = int(std::floor(inPosY[i] / inCellSize));
-		int cz = int(std::floor(inPosZ[i] / inCellSize));
-		uint64 key = HashCell(cx, cy, cz);
-		++counts[key];
-	}
-	uint cursor = 0;
-	for (auto &kv : counts)
-	{
-		CellRange range;
-		range.mStart = cursor;
-		range.mCount = kv.second;
-		mCellMap[kv.first] = range;
-		cursor += kv.second;
-		kv.second = range.mStart; // reuse as write cursor during scatter
-	}
-	// Second pass: scatter (uses counts values as cursors, restored via mCellMap starts).
-	for (uint i = 0; i < n; ++i)
-	{
-		int cx = int(std::floor(inPosX[i] / inCellSize));
-		int cy = int(std::floor(inPosY[i] / inCellSize));
-		int cz = int(std::floor(inPosZ[i] / inCellSize));
-		uint64 key = HashCell(cx, cy, cz);
-		uint &pos = counts[key];
-		mEntries[pos++] = i;
+		mEntries[i] = mSortA[i].mIndex;
+		if (i + 1 == n || mSortA[i + 1].mKey != mSortA[runStart].mKey)
+		{
+			uint64 key = mSortA[runStart].mKey;
+			uint slot = uint((key ^ (key >> 32)) & uint64(mTableMask));
+			while (mTableRanges[slot].mCount != 0)
+				slot = (slot + 1) & mTableMask;
+			mTableKeys[slot] = key;
+			mTableRanges[slot] = CellRange{ runStart, i + 1 - runStart };
+			runStart = i + 1;
+		}
 	}
 }
 

@@ -192,8 +192,9 @@ cmake --build build --target AdvancedPhysicsBenchmark && ./build/AdvancedPhysics
 
 | Scenario | Result |
 |---|---|
-| SPH 8000 particles, sequential | 169.7 ms/step (30 steps @ 1/240 s, incl. 4 substeps) |
-| SPH 8000 particles, 4-thread JobSystem | 98.6 ms/step (≈1.7× on 2 vCPUs; hash lookups dominate) |
+| SPH 8000 particles, sequential | 144.8 ms/step (30 steps @ 1/240 s, incl. 4 substeps; was 169.7 before the grid optimisation below) |
+| SPH 8000 particles, 4-thread JobSystem | 88.6 ms/step (≈1.6× on 2 vCPUs) |
+| Spatial hash grid (8000 particles): build / neighbour sweep | 0.242 ms/build (1000 cells) / 7.05 ms/sweep (≈26 neighbours/particle) |
 | PBD cloth 32×32 (3906 constraints, 10 iters) | 0.71 ms/step |
 | FEM box 10×10×10 (1331 verts, 6000 tets) | 1.72 ms/step |
 | SDF sphere build (cell 0.04) | 9.0 ms, 7.1 MB grid |
@@ -202,10 +203,17 @@ cmake --build build --target AdvancedPhysicsBenchmark && ./build/AdvancedPhysics
 | Articulation 100-link chain: dense / ABA | 45.3 / 0.140 ms/step |
 | Articulation 200-link chain: dense / ABA | 797 / 0.278 ms/step (O(n³) vs O(n) scaling confirmed) |
 
-Performance notes / known costs: SPH neighbour search goes through a hash map
-per cell lookup (27 cell lookups/particle/pass); a sorted-cell or dense-grid
-layout would speed this up (future optimisation). PBD/FEM/articulation costs
-above are single-threaded reference numbers.
+Performance notes / known costs: profiling (isolated grid micro-benchmark)
+showed pure neighbour sweeps account for ~56% of SPH step cost, but mostly
+candidate gathering (cache misses on SoA position reads), not cell lookups.
+The grid was nevertheless rebuilt around a flat open-addressing cell table
+(load ≤ 0.5) with an LSD radix-sort build (replacing two hash maps):
+build 0.332 → 0.242 ms, sweep 7.80 → 7.05 ms, SPH step 167.6 → 144.8 ms
+sequential (−14%) — with bitwise-identical neighbour sets and trajectories
+(same visit counts and KE in the benchmark; all physics tests unchanged).
+Further gains would need cell-major particle permutation (breaks index
+stability), deferred. PBD/FEM/articulation costs above are single-threaded
+reference numbers.
 
 ## Verification
 

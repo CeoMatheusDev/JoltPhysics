@@ -31,6 +31,37 @@ static double sNowMs()
 	return duration_cast<duration<double, std::milli>>(steady_clock::now().time_since_epoch()).count();
 }
 
+// Isolates spatial-hash cost: grid build + pure neighbour iteration
+// (counting callback, no physics math) vs the full SPH step cost.
+static void sBenchGridLookup()
+{
+	ParticleSystem::Settings settings;
+	settings.mMode = EParticleMode::SPH;
+	settings.mSmoothingLength = 0.15f;
+	ParticleSystem system(settings);
+	float spacing = 0.075f;
+	for (int z = 0; z < 20; ++z)
+		for (int y = 0; y < 20; ++y)
+			for (int x = 0; x < 20; ++x)
+				system.AddParticle(Vec3(spacing * x, 0.5f + spacing * y, spacing * z), Vec3::sZero(), 0.5f, 0.04f);
+	SpatialHashGrid &grid = system.GetGrid();
+	const float h = settings.mSmoothingLength;
+	const int numBuilds = 200;
+	double t0 = sNowMs();
+	for (int b = 0; b < numBuilds; ++b)
+		grid.Build(system.GetPosX(), system.GetPosY(), system.GetPosZ(), h);
+	double t1 = sNowMs();
+	uint64 visits = 0;
+	const int numSweeps = 400;
+	for (int s = 0; s < numSweeps; ++s)
+		for (uint i = 0; i < system.GetNumParticles(); ++i)
+			grid.ForEachNeighbor(i, system.GetPosition(i), h, [&](uint, Vec3Arg, float) { ++visits; });
+	double t2 = sNowMs();
+	printf("Grid build: %.4f ms/build (%u cells), neighbour sweep: %.4f ms/sweep (%llu visits, %.0f ns/particle)\n",
+		(t1 - t0) / numBuilds, grid.GetNumCells(), (t2 - t1) / numSweeps, (unsigned long long)visits,
+		(t2 - t1) * 1e6 / (numSweeps * system.GetNumParticles()));
+}
+
 static void sBenchSPH(JobSystem *inJobs, const char *inLabel)
 {
 	ParticleSystem::Settings settings;
@@ -191,6 +222,7 @@ int main()
 	Factory::sInstance = new Factory();
 	RegisterTypes();
 	printf("Advanced physics benchmark (see Docs/Development/PhysicsExpansion.md)\n");
+	sBenchGridLookup();
 	sBenchSPH(nullptr, "sequential");
 	JobSystemThreadPool pool;
 	pool.Init(1024, 8, 4); // (maxJobs, maxBarriers, threads)
