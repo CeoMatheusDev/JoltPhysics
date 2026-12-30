@@ -549,6 +549,44 @@ void FEMBody::AssembleForces(Array<Vec3> &outForces, JobSystem *inJobSystem)
 			outForces[i] += mAssemblyBuffers[j][i];
 }
 
+void FEMBody::ApplyGroundAndSDFCollisions()
+{
+	// Collision: ground plane + optional SDF (position projection + friction).
+	for (uint i = 0; i < mPositions.size(); ++i)
+	{
+		if (mPins[i].mPinned || mInvMass[i] <= 0.0f)
+			continue;
+		Vec3 p = mPositions[i];
+		Vec3 v = mVelocities[i];
+		if (mSettings.mGroundY > -FLT_MAX * 0.5f && p.GetY() < mSettings.mGroundY)
+		{
+			p.SetY(mSettings.mGroundY);
+			if (v.GetY() < 0.0f)
+				v.SetY(0.0f);
+			Vec3 vt(v.GetX(), 0.0f, v.GetZ());
+			vt *= (1.0f - mSettings.mGroundFriction);
+			v.SetX(vt.GetX()); v.SetZ(vt.GetZ());
+			// Contact damping: dissipates the elastic rebound jitter that explicit
+			// FEM otherwise sustains at a rigid ground contact.
+			v *= (1.0f - 0.5f * mSettings.mGroundFriction);
+		}
+		if (mSDF)
+		{
+			Vec3 corrected, normal;
+			float depth = 0.0f;
+			if (mSDF->PushOut(p, 0.0f, corrected, normal, depth))
+			{
+				p = corrected;
+				float vn = v.Dot(normal);
+				if (vn < 0.0f)
+					v -= normal * vn;
+			}
+		}
+		mPositions[i] = p;
+		mVelocities[i] = v;
+	}
+}
+
 void FEMBody::Substep(float inDt, JobSystem *inJobSystem)
 {
 	if (mPositions.empty() || mTets.empty())
@@ -586,44 +624,17 @@ void FEMBody::Substep(float inDt, JobSystem *inJobSystem)
 		mVelocities[i] = v;
 		mPositions[i] += v * inDt;
 	}
-	// Collision: ground plane + optional SDF (position projection + friction).
-	for (uint i = 0; i < mPositions.size(); ++i)
-	{
-		if (mPins[i].mPinned || mInvMass[i] <= 0.0f)
-			continue;
-		Vec3 p = mPositions[i];
-		Vec3 v = mVelocities[i];
-		if (mSettings.mGroundY > -FLT_MAX * 0.5f && p.GetY() < mSettings.mGroundY)
-		{
-			p.SetY(mSettings.mGroundY);
-			if (v.GetY() < 0.0f)
-				v.SetY(0.0f);
-			Vec3 vt(v.GetX(), 0.0f, v.GetZ());
-			vt *= (1.0f - mSettings.mGroundFriction);
-			v.SetX(vt.GetX()); v.SetZ(vt.GetZ());
-			// Contact damping: dissipates the elastic rebound jitter that explicit
-			// FEM otherwise sustains at a rigid ground contact.
-			v *= (1.0f - 0.5f * mSettings.mGroundFriction);
-		}
-		if (mSDF)
-		{
-			Vec3 corrected, normal;
-			float depth = 0.0f;
-			if (mSDF->PushOut(p, 0.0f, corrected, normal, depth))
-			{
-				p = corrected;
-				float vn = v.Dot(normal);
-				if (vn < 0.0f)
-					v -= normal * vn;
-			}
-		}
-		mPositions[i] = p;
-		mVelocities[i] = v;
-	}
+	ApplyGroundAndSDFCollisions();
 	// Hybrid XPBD volumetric projection, then rigid-body coupling
 	// (two-way impulses) and inverted-element recovery.
 	ProjectVolumesXPBD(inDt);
 	ResolveSelfCollisions(inDt);
+	// Re-project ground/SDF after XPBD + self-collision moved positions:
+	// XPBD volume projection alone can pull vertices back inside the
+	// ground/SDF (its rest-volume manifold includes penetrating states
+	// when a mesh spawns overlapping), which would defeat the collision
+	// constraint at the end of the substep.
+	ApplyGroundAndSDFCollisions();
 	if (mPhysicsSystem)
 		CollideNodesWithBodies(inDt);
 	if (mSettings.mRecoverInvertedElements)
@@ -637,6 +648,11 @@ void FEMBody::Substep(float inDt, JobSystem *inJobSystem)
 				++count;
 		mLastInvertedCount += count;
 	}
+	// Final ground/SDF projection: inversion recovery restores
+	// previous-substep positions, which re-penetrates colliders when a
+	// mesh spawns overlapping (recovered vertices return inside). The
+	// collision constraint is hard, so it is enforced last.
+	ApplyGroundAndSDFCollisions();
 	// Clear external forces after consuming them in this substep (first substep only semantics:
 	// forces are re-applied each substep if caller adds them per Step; clear here to avoid accumulation).
 	for (auto &f : mForces)

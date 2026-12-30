@@ -175,6 +175,25 @@ public:
 	/// Joint-space mass matrix (row-major n x n, n = GetNumDOFs()); returned for testing/debugging.
 	void				ComputeMassMatrix(Array<float> &outMatrix) const;
 
+	/// World velocity of a point rigidly attached to a link, from the
+	/// current generalized velocities (sum of J_col * qd over ancestor
+	/// DOFs). Phase 4.4: exposed for external contact couplers (e.g.
+	/// ArticulatedFEMCoupler). Requires an ensured structure (call
+	/// UpdateKinematics() or Step() first).
+	Vec3				GetLinkPointVelocity(uint inLink, Vec3Arg inWorldPoint) const;
+	/// Directional inverse effective mass of a link point,
+	/// dir^T J M^-1 J^T dir (unit dir). Returns 0 when the point cannot
+	/// move along dir through the joints (fixed base, perpendicular
+	/// Jacobian) or when the dense mass matrix is unavailable
+	/// (n > 256 DOFs or singular). The LU factorization is cached and
+	/// reused while generalized positions are unchanged.
+	float				GetLinkPointInverseMass(uint inLink, Vec3Arg inWorldPoint, Vec3Arg inDirection) const;
+	/// Apply a world impulse at a point rigidly attached to a link:
+	/// qd += M^-1 J^T impulse (dense mass matrix, cached LU as above).
+	/// Returns false when no factorization is available (see
+	/// GetLinkPointInverseMass); the impulse is then not applied.
+	bool				ApplyLinkImpulse(uint inLink, Vec3Arg inWorldPoint, Vec3Arg inImpulse);
+
 private:
 	/// Per-link dynamics state computed by the forward propagation pass,
 	/// shared by the dense and ABA solvers.
@@ -211,6 +230,12 @@ private:
 	void				EnsureStructure();
 	void				ForwardKinematics(bool inComputeBias);
 	uint				DescendantOrSelf(uint inLink, uint inAncestor) const;
+	/// Per-DOF world axes/joint points and per-link rotation/COM positions
+	/// from generalized positions alone (extracted from ComputeMassMatrix;
+	/// single source of truth for point Jacobians).
+	void				ComputeDOFWorldFK(Array<Vec3> &outAxisWorld, Array<Vec3> &outJointWorld, Array<Mat44> &outLinkRot, Array<Vec3> &outLinkCom) const;
+	/// Ensure the cached dense mass-matrix LU (keyed by mQ) is valid.
+	bool				EnsurePointImpulseLU() const;
 
 	/// Forward propagation: FK, per-DOF world axes/joint points, velocities and
 	/// bias accelerations (qdd = 0). Identical math to the original dense Step.
@@ -244,6 +269,12 @@ private:
 	float				mLinkCollisionRestitution = 0.0f;
 	float				mLinkCollisionFriction = 0.5f;
 	uint				mLastLinkContactCount = 0;
+	// Cached LU of the dense mass matrix for point-impulse queries
+	// (invalidated whenever generalized positions change).
+	mutable Array<float>	mPointImpulseLU;
+	mutable Array<float>	mPointImpulseLUQ;
+	mutable Array<int>	mPointImpulsePivots;
+	mutable bool			mPointImpulseLUValid = false;
 };
 
 JPH_NAMESPACE_END

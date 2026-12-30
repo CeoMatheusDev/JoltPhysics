@@ -131,6 +131,7 @@ public:
 	const Array<Tet> &	GetTets() const { return mTets; }
 
 	/// Pin/unpin a vertex. A pinned vertex is held at mPinTargets (or its current position).
+	bool				IsVertexPinned(uint inIndex) const { return inIndex < mPins.size() && mPins[inIndex].mPinned; }
 	void				PinVertex(uint inIndex, Vec3Arg inTargetPosition);
 	void				PinVertex(uint inIndex) { PinVertex(inIndex, GetVertexPosition(inIndex)); }
 	void				UnpinVertex(uint inIndex);
@@ -200,6 +201,11 @@ private:
 	void				EnsureBuffers();
 	void				AssembleForces(Array<Vec3> &outForces, JobSystem *inJobSystem);
 	void				Substep(float inDt, JobSystem *inJobSystem);
+	/// Ground-plane + SDF positional projection (removes inward normal
+	/// velocity). Called before and after XPBD/self-collision projection
+	/// within a substep so those projections cannot leave vertices inside
+	/// the ground/SDF (Phase 4.4 ordering fix).
+	void				ApplyGroundAndSDFCollisions();
 	void				CollideNodesWithBodies(float inDt);
 	void				RecoverInvertedElements();
 	/// One XPBD Gauss-Seidel pass over tet-volume constraints (see Settings).

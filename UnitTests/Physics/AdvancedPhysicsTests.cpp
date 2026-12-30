@@ -8,6 +8,7 @@
 #include <Jolt/Physics/Deformable/FEMBody.h>
 #include <Jolt/Physics/SDF/SignedDistanceField.h>
 #include <Jolt/Physics/Articulation/ArticulatedSystem.h>
+#include <Jolt/Physics/Articulation/ArticulatedFEMCoupler.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Physics/Particles/ParticleBodyCoupler.h>
 #include <Jolt/Physics/Collision/Shape/SDFShape.h>
@@ -2477,6 +2478,278 @@ TEST_SUITE("ArticulationABATests")
 		float vxSlippery = run(0.0f);
 		CHECK(vxSlippery < 0.15f);  // no friction: box left behind
 		CHECK(vxFriction > 0.25f);  // friction drags box along with the link (link speed 0.4)
+	}
+}
+
+TEST_SUITE("ArticulationFEMCouplingTests")
+{
+	auto makePendulum = [](ArticulatedSystem &system, float inCollisionRadius, float inMass = 1.0f) {
+		ArticulatedLink base;
+		base.mParent = -1;
+		base.mJointType = EArticulationJointType::Fixed;
+		system.AddLink(base);
+		ArticulatedLink link;
+		link.mMass = inMass;
+		link.mInertiaDiagonal = Vec3(0.01f * inMass, 0.01f * inMass, 0.01f * inMass);
+		link.mParent = 0;
+		link.mJointType = EArticulationJointType::Revolute;
+		link.mAxis = Vec3::sAxisZ();
+		link.mParentAnchor = Vec3::sZero();
+		link.mChildAnchor = Vec3(0, 1, 0); // COM 1 m below the joint at q = 0
+		link.mCollisionSphereCenter = Vec3::sZero();
+		link.mCollisionRadius = inCollisionRadius;
+		system.AddLink(link);
+	};
+	auto makeFEMSettings = [](bool inGravity) {
+		FEMBody::Settings s;
+		s.mGravity = inGravity ? Vec3(0, -9.81f, 0) : Vec3::sZero();
+		s.mGroundY = -100.0f; // far below the scene: no ground plane interference
+		return s;
+	};
+	auto femCentroid = [](const FEMBody &fem) {
+		Vec3 c = Vec3::sZero();
+		for (uint i = 0; i < fem.GetNumVertices(); ++i)
+			c += fem.GetVertexPosition(i);
+		return c / float(std::max(1u, fem.GetNumVertices()));
+	};
+	auto femMeanVelocity = [](const FEMBody &fem) {
+		Vec3 v = Vec3::sZero();
+		for (uint i = 0; i < fem.GetNumVertices(); ++i)
+			v += fem.GetVertexVelocity(i);
+		return v / float(std::max(1u, fem.GetNumVertices()));
+	};
+
+	TEST_CASE("TestArticulationFEMTwoWayTransfer")
+	{
+		// A free FEM block flying into a hanging pendulum bob must push the
+		// pendulum (generalized velocity appears) and be slowed by it,
+		// versus an uncoupled control where neither happens.
+		const float dt = 1.0f / 240.0f;
+		ArticulatedSystem coupledArt, controlArt;
+		makePendulum(coupledArt, 0.25f, 5.0f);
+		makePendulum(controlArt, 0.25f, 5.0f);
+		coupledArt.SetGravity(Vec3::sZero());
+		controlArt.SetGravity(Vec3::sZero());
+		FEMBody::Settings femSettings = makeFEMSettings(false);
+		femSettings.mDensity = 300.0f; // 8.1 kg block vs 5 kg bob: visible transfer both ways
+		FEMBody coupledFEM(femSettings), controlFEM(femSettings);
+		coupledFEM.CreateBoxGrid(Vec3(-1.35f, -1.07f, -0.15f), Vec3(-1.05f, -0.77f, 0.15f), 2, 2, 2);
+		controlFEM.CreateBoxGrid(Vec3(-1.35f, -1.07f, -0.15f), Vec3(-1.05f, -0.77f, 0.15f), 2, 2, 2);
+		for (uint i = 0; i < coupledFEM.GetNumVertices(); ++i)
+		{
+			coupledFEM.SetVertexVelocity(i, Vec3(1.5f, 0, 0));
+			controlFEM.SetVertexVelocity(i, Vec3(1.5f, 0, 0));
+		}
+		ArticulatedFEMCoupler coupler;
+		float maxCoupledQd = 0.0f, maxControlQd = 0.0f;
+		uint contactSteps = 0;
+		for (int step = 0; step < 240; ++step)
+		{
+			coupledArt.Step(dt);
+			coupledFEM.Step(dt);
+			if (coupler.Resolve(coupledArt, coupledFEM, dt) > 0)
+				++contactSteps;
+			controlArt.Step(dt);
+			controlFEM.Step(dt);
+			maxCoupledQd = std::max(maxCoupledQd, std::fabs(coupledArt.GetVelocity(0)));
+			maxControlQd = std::max(maxControlQd, std::fabs(controlArt.GetVelocity(0)));
+		}
+		const float coupledVx = femMeanVelocity(coupledFEM).GetX();
+		const float controlVx = femMeanVelocity(controlFEM).GetX();
+		const float deflection = (femCentroid(coupledFEM) - femCentroid(controlFEM)).Length();
+		INFO("maxCoupledQd=", maxCoupledQd, " maxControlQd=", maxControlQd, " contactSteps=", contactSteps, " coupledVx=", coupledVx, " controlVx=", controlVx, " deflection=", deflection);
+		CHECK(contactSteps > 0);
+		CHECK(maxControlQd < 1e-6f); // untouched without coupling
+		CHECK(maxCoupledQd > 0.3f); // FEM block knocked the pendulum
+		CHECK(controlVx > coupledVx); // block lost forward speed to the pendulum
+		CHECK(deflection > 0.08f); // and was deflected off its straight-line path
+		for (uint i = 0; i < coupledFEM.GetNumVertices(); ++i)
+			CHECK(sAllFinite(coupledFEM.GetVertexPosition(i)));
+	}
+
+	TEST_CASE("TestArticulationFEMOneWayKinematic")
+	{
+		// ArticulationDrivesFEM: the swinging pendulum must push the FEM
+		// block, while the articulation trajectory stays bit-identical to
+		// the uncoupled control (no impulse is applied to it).
+		const float dt = 1.0f / 240.0f;
+		ArticulatedSystem coupledArt, controlArt;
+		makePendulum(coupledArt, 0.25f);
+		makePendulum(controlArt, 0.25f);
+		coupledArt.SetGravity(Vec3(0, -9.81f, 0));
+		controlArt.SetGravity(Vec3(0, -9.81f, 0));
+		coupledArt.SetPosition(0, 0.9f);
+		controlArt.SetPosition(0, 0.9f);
+		FEMBody coupledFEM(makeFEMSettings(false)), controlFEM(makeFEMSettings(false));
+		coupledFEM.CreateBoxGrid(Vec3(-0.7f, -1.15f, -0.15f), Vec3(-0.4f, -0.85f, 0.15f), 2, 2, 2);
+		controlFEM.CreateBoxGrid(Vec3(-0.7f, -1.15f, -0.15f), Vec3(-0.4f, -0.85f, 0.15f), 2, 2, 2);
+		const Vec3 startCentroid = femCentroid(coupledFEM);
+		ArticulatedFEMCoupler coupler;
+		ArticulatedFEMCoupler::Settings couplerSettings = coupler.GetSettings();
+		couplerSettings.mDirection = EArticulatedFEMCouplingDirection::ArticulationDrivesFEM;
+		coupler.SetSettings(couplerSettings);
+		uint contactSteps = 0;
+		for (int step = 0; step < 240; ++step)
+		{
+			coupledArt.Step(dt);
+			coupledFEM.Step(dt);
+			if (coupler.Resolve(coupledArt, coupledFEM, dt) > 0)
+				++contactSteps;
+			controlArt.Step(dt);
+			controlFEM.Step(dt);
+		}
+		CHECK(contactSteps > 0);
+		// Bit-identical articulation trajectory in one-way mode.
+		CHECK(coupledArt.GetPosition(0) == controlArt.GetPosition(0));
+		CHECK(coupledArt.GetVelocity(0) == controlArt.GetVelocity(0));
+		// FEM block was knocked off its rest position only when coupled.
+		const float coupledDisp = (femCentroid(coupledFEM) - startCentroid).Length();
+		const float controlDisp = (femCentroid(controlFEM) - startCentroid).Length();
+		INFO("coupledDisp=", coupledDisp, " controlDisp=", controlDisp);
+		CHECK(controlDisp < 1e-6f);
+		CHECK(coupledDisp > 0.05f);
+		for (uint i = 0; i < coupledFEM.GetNumVertices(); ++i)
+			CHECK(sAllFinite(coupledFEM.GetVertexPosition(i)));
+	}
+
+	TEST_CASE("TestArticulationFEMRestingContact")
+	{
+		// A block dropped onto a prismatic link's sphere must be caught
+		// (no tunnelling), while the uncoupled control falls straight
+		// through the sphere region.
+		const float dt = 1.0f / 240.0f;
+		auto makeSlider = [](ArticulatedSystem &system) {
+			ArticulatedLink base;
+			base.mParent = -1;
+			base.mJointType = EArticulationJointType::Fixed;
+			system.AddLink(base);
+			ArticulatedLink link;
+			link.mMass = 50.0f;
+			link.mInertiaDiagonal = Vec3(1, 1, 1);
+			link.mParent = 0;
+			link.mJointType = EArticulationJointType::Prismatic;
+			link.mAxis = Vec3::sAxisY();
+			link.mParentAnchor = Vec3::sZero();
+			link.mChildAnchor = Vec3::sZero();
+			link.mCollisionSphereCenter = Vec3::sZero();
+			link.mCollisionRadius = 0.25f;
+			system.AddLink(link);
+		};
+		ArticulatedSystem coupledArt, controlArt;
+		makeSlider(coupledArt);
+		makeSlider(controlArt);
+		// Hold the slider at q = 0 with a stiff PD motor (otherwise it
+		// free-falls together with the block and they never meet).
+		auto addHoldMotor = [](ArticulatedSystem &system) {
+			ArticulationMotor motor;
+			motor.mEnabled = true;
+			motor.mTarget = 0.0f;
+			motor.mStiffness = 5000.0f;
+			motor.mDamping = 800.0f;
+			system.SetMotor(0, motor);
+		};
+		addHoldMotor(coupledArt);
+		addHoldMotor(controlArt);
+		FEMBody coupledFEM(makeFEMSettings(true)), controlFEM(makeFEMSettings(true));
+		coupledFEM.CreateBoxGrid(Vec3(-0.15f, 0.45f, -0.15f), Vec3(0.15f, 0.75f, 0.15f), 2, 2, 2);
+		controlFEM.CreateBoxGrid(Vec3(-0.15f, 0.45f, -0.15f), Vec3(0.15f, 0.75f, 0.15f), 2, 2, 2);
+		ArticulatedFEMCoupler coupler;
+		ArticulatedFEMCoupler::Settings couplerSettings = coupler.GetSettings();
+		couplerSettings.mFriction = 0.5f;
+		coupler.SetSettings(couplerSettings);
+		// Radial gap: (|vertex - sphereCenter| - radius). The soft block
+		// drapes over the sphere, so a vertical-height metric is invalid;
+		// the radial gap must stay >= ~0 (no vertex inside the sphere).
+		float minRadialGapCoupled = FLT_MAX, minRadialGapControl = FLT_MAX, maxSpeed = 0.0f;
+		uint contactSteps = 0;
+		for (int step = 0; step < 480; ++step)
+		{
+			coupledArt.Step(dt);
+			coupledFEM.Step(dt);
+			if (coupler.Resolve(coupledArt, coupledFEM, dt) > 0)
+				++contactSteps;
+			controlArt.Step(dt);
+			controlFEM.Step(dt);
+			const Vec3 centerCoupled = coupledArt.GetLinkCenterOfMassPosition(1);
+			const Vec3 centerControl = controlArt.GetLinkCenterOfMassPosition(1);
+			for (uint i = 0; i < coupledFEM.GetNumVertices(); ++i)
+			{
+				minRadialGapCoupled = std::min(minRadialGapCoupled, (coupledFEM.GetVertexPosition(i) - centerCoupled).Length() - 0.25f);
+				maxSpeed = std::max(maxSpeed, coupledFEM.GetVertexVelocity(i).Length());
+			}
+			for (uint i = 0; i < controlFEM.GetNumVertices(); ++i)
+				minRadialGapControl = std::min(minRadialGapControl, (controlFEM.GetVertexPosition(i) - centerControl).Length() - 0.25f);
+		}
+		INFO("minRadialGapCoupled=", minRadialGapCoupled, " minRadialGapControl=", minRadialGapControl, " maxSpeed=", maxSpeed, " contactSteps=", contactSteps);
+		CHECK(contactSteps > 0);
+		CHECK(minRadialGapCoupled > -0.03f); // caught by the sphere, no tunnelling
+		CHECK(minRadialGapControl < -0.2f); // control passes through the center region
+		CHECK(maxSpeed < 8.0f);
+		for (uint i = 0; i < coupledFEM.GetNumVertices(); ++i)
+			CHECK(sAllFinite(coupledFEM.GetVertexPosition(i)));
+		INFO("sliderQ=", coupledArt.GetPosition(0));
+		CHECK(std::fabs(coupledArt.GetPosition(0)) < 0.5f); // motor held the slider near q = 0
+		// Block remains outside the sphere volume at the end (draped over
+		// it, not swallowed or fallen through).
+		const Vec3 endCenter = coupledArt.GetLinkCenterOfMassPosition(1);
+		CHECK((femCentroid(coupledFEM) - endCenter).Length() > 0.2f);
+	}
+
+	TEST_CASE("TestArticulationFEMPinnedVertexSkipped")
+	{
+		// A pinned FEM vertex inside a link sphere must not generate a
+		// contact (pinned vertices are excluded from coupling).
+		ArticulatedSystem art;
+		makePendulum(art, 0.25f);
+		art.SetGravity(Vec3::sZero());
+		art.UpdateKinematics();
+		FEMBody fem(makeFEMSettings(false));
+		Array<Vec3> verts = { Vec3(0, -1, 0), Vec3(0.8f, -1.2f, 0), Vec3(-0.8f, -1.2f, 0.3f), Vec3(0, -0.4f, -0.6f) };
+		Array<uint32> indices = { 0, 1, 2, 3 };
+		CHECK(fem.SetMesh(verts, indices) == 1);
+		fem.PinVertex(0); // at the sphere center (0,-1,0)
+		ArticulatedFEMCoupler coupler;
+		CHECK(coupler.Resolve(art, fem, 1.0f / 240.0f) == 0);
+		for (int s = 0; s < 10; ++s)
+		{
+			fem.Step(1.0f / 240.0f);
+			CHECK(coupler.Resolve(art, fem, 1.0f / 240.0f) == 0);
+		}
+		CHECK(fem.GetVertexPosition(0) == Vec3(0, -1, 0));
+	}
+
+	TEST_CASE("TestFEMAgainstSDFCollider")
+	{
+		// Phase 4.4 cross-system check: FEM vertices overlapping an SDF
+		// sphere are pushed out to the surface and into-nonpositive normal
+		// velocity is removed (FEMBody::SetSDFCollider).
+		Ref<SignedDistanceField> sdf = SignedDistanceField::sCreateSphere(0.5f, 0.05f, 0.3f);
+		CHECK(sdf != nullptr);
+		if (sdf == nullptr)
+			return;
+		FEMBody fem(makeFEMSettings(false));
+		fem.CreateBoxGrid(Vec3(0.2f, -0.15f, -0.15f), Vec3(0.5f, 0.15f, 0.15f), 2, 2, 2);
+		fem.SetSDFCollider(sdf);
+		{
+			Vec3 corr, nrm; float dep = 0.0f;
+			const bool po = sdf->PushOut(Vec3(0.2f, 0, 0), 0.0f, corr, nrm, dep);
+			CHECK(po);
+			CHECK(corr.GetX() > 0.49f);
+		}
+		fem.SetVertexVelocity(13, Vec3(-1, 0, 0)); // one vertex driven into the sphere
+		for (int s = 0; s < 120; ++s)
+			fem.Step(1.0f / 240.0f);
+		float minField = FLT_MAX;
+		uint worstIdx = 0;
+		for (uint i = 0; i < fem.GetNumVertices(); ++i)
+		{
+			CHECK(sAllFinite(fem.GetVertexPosition(i)));
+			const float f = sdf->Sample(fem.GetVertexPosition(i));
+			if (f < minField) { minField = f; worstIdx = i; }
+		}
+		const Vec3 wp = fem.GetVertexPosition(worstIdx);
+		INFO("minField=", minField, " worst=", worstIdx, " pos=", wp.GetX(), ",", wp.GetY(), ",", wp.GetZ(), " vel=", fem.GetVertexVelocity(worstIdx).GetX());
+		CHECK(minField > -0.02f); // no vertex remains inside the field
 	}
 }
 

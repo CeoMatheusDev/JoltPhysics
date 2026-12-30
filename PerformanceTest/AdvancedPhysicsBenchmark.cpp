@@ -18,6 +18,7 @@
 #include <Jolt/Physics/Deformable/FEMBody.h>
 #include <Jolt/Physics/SDF/SignedDistanceField.h>
 #include <Jolt/Physics/Articulation/ArticulatedSystem.h>
+#include <Jolt/Physics/Articulation/ArticulatedFEMCoupler.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <cstdio>
 #include <chrono>
@@ -302,6 +303,52 @@ static void sBenchArticulationSolver(int inNumLinks, EArticulationSolver inSolve
 		(t1 - t0) / inNumSteps, system.GetKineticEnergy());
 }
 
+// Articulation <-> FEM impulse coupling (Phase 4.4): pendulum bob sphere
+// vs a small FEM block flying into it and settling against it. Reports the
+// coupled step cost (articulation + FEM + coupler Resolve).
+static void sBenchArticulationFEM()
+{
+	ArticulatedSystem art;
+	ArticulatedLink base;
+	base.mParent = -1;
+	base.mJointType = EArticulationJointType::Fixed;
+	art.AddLink(base);
+	ArticulatedLink link;
+	link.mMass = 5.0f;
+	link.mInertiaDiagonal = Vec3(0.05f, 0.05f, 0.05f);
+	link.mParent = 0;
+	link.mJointType = EArticulationJointType::Revolute;
+	link.mAxis = Vec3::sAxisZ();
+	link.mChildAnchor = Vec3(0, 1, 0);
+	link.mCollisionSphereCenter = Vec3::sZero();
+	link.mCollisionRadius = 0.25f;
+	art.AddLink(link);
+	art.SetGravity(Vec3::sZero());
+
+	FEMBody::Settings femSettings;
+	femSettings.mGravity = Vec3::sZero();
+	femSettings.mGroundY = -100.0f;
+	femSettings.mDensity = 300.0f;
+	FEMBody fem(femSettings);
+	fem.CreateBoxGrid(Vec3(-1.5f, -1.07f, -0.15f), Vec3(-1.2f, -0.77f, 0.15f), 4, 4, 4);
+	for (uint i = 0; i < fem.GetNumVertices(); ++i)
+		fem.SetVertexVelocity(i, Vec3(1.5f, 0, 0));
+
+	ArticulatedFEMCoupler coupler;
+	const float dt = 1.0f / 240.0f;
+	const int numSteps = 240;
+	uint totalContacts = 0;
+	double t0 = sNowMs();
+	for (int s = 0; s < numSteps; ++s)
+	{
+		art.Step(dt);
+		fem.Step(dt);
+		totalContacts += coupler.Resolve(art, fem, dt);
+	}
+	double t1 = sNowMs();
+	printf("Articulation<->FEM coupled (pendulum + 125-vert block): %.4f ms/step (%u contact-steps)\n", (t1 - t0) / numSteps, totalContacts);
+}
+
 static void sBenchArticulation()
 {
 	sBenchArticulationSolver(30, EArticulationSolver::JacobianMassMatrix, 1000);
@@ -327,6 +374,7 @@ int main()
 	sBenchFEM(&pool);
 	sBenchSDF();
 	sBenchArticulation();
+	sBenchArticulationFEM();
 	UnregisterTypes();
 	delete Factory::sInstance;
 	return 0;

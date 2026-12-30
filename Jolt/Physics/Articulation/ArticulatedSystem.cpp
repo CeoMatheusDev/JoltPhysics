@@ -725,20 +725,17 @@ void ArticulatedSystem::IntegrateAndClampLimits(const Array<float> &inQdd, float
 	}
 }
 
-void ArticulatedSystem::ComputeMassMatrix(Array<float> &outMatrix) const
+void ArticulatedSystem::ComputeDOFWorldFK(Array<Vec3> &outAxisWorld, Array<Vec3> &outJointWorld, Array<Mat44> &outLinkRot, Array<Vec3> &outLinkCom) const
 {
 	const uint n = mNumDOFs;
-	outMatrix.resize(n * n, 0.0f);
-	if (n == 0)
-		return;
-	// Recompute Jacobians via a zero-velocity FK pass (mass matrix is velocity-independent).
-	// We reuse Step's propagation logic in miniature: temporarily this duplicates FK axis computation.
-	// Simpler and exact: numeric assembly from link transforms + per-DOF axes.
-	// Build axes/joint points:
-	Array<Vec3> dofAxisWorld(n, Vec3::sZero());
-	Array<Vec3> dofJointWorld(n, Vec3::sZero());
-	Array<Mat44> linkRot(mLinks.size(), Mat44::sIdentity());
-	Array<Vec3> linkCom(mLinks.size(), Vec3::sZero());
+	outAxisWorld.resize(n, Vec3::sZero());
+	outJointWorld.resize(n, Vec3::sZero());
+	outLinkRot.resize(mLinks.size(), Mat44::sIdentity());
+	outLinkCom.resize(mLinks.size(), Vec3::sZero());
+	Array<Vec3> &dofAxisWorld = outAxisWorld;
+	Array<Vec3> &dofJointWorld = outJointWorld;
+	Array<Mat44> &linkRot = outLinkRot;
+	Array<Vec3> &linkCom = outLinkCom;
 	if (!mLinks.empty())
 	{
 		linkRot[0] = Mat44::sIdentity();
@@ -789,7 +786,21 @@ void ArticulatedSystem::ComputeMassMatrix(Array<float> &outMatrix) const
 			linkRot[i] = childRot;
 			linkCom[i] = jc - childRot.Multiply3x3(link.mChildAnchor);
 		}
-	}
+	}}
+
+void ArticulatedSystem::ComputeMassMatrix(Array<float> &outMatrix) const
+{
+	const uint n = mNumDOFs;
+	outMatrix.resize(n * n, 0.0f);
+	if (n == 0)
+		return;
+	// Recompute Jacobians via a zero-velocity FK pass (mass matrix is velocity-independent).
+	// (FK axes/joint points come from ComputeDOFWorldFK, shared with the point-impulse helpers below.)
+	// Simpler and exact: numeric assembly from link transforms + per-DOF axes.
+	// Build axes/joint points:
+	Array<Vec3> dofAxisWorld, dofJointWorld, linkCom;
+	Array<Mat44> linkRot;
+	ComputeDOFWorldFK(dofAxisWorld, dofJointWorld, linkRot, linkCom);
 	for (uint i = 1; i < mLinks.size(); ++i)
 	{
 		const ArticulatedLink &link = mLinks[i];
@@ -814,6 +825,105 @@ void ArticulatedSystem::ComputeMassMatrix(Array<float> &outMatrix) const
 			}
 		}
 	}
+}
+
+bool ArticulatedSystem::EnsurePointImpulseLU() const
+{
+	if (mNumDOFs == 0 || mNumDOFs > 256)
+		return false;
+	if (mPointImpulseLUValid && mPointImpulseLUQ.size() == mQ.size())
+	{
+		bool same = true;
+		for (size_t i = 0; i < mQ.size(); ++i)
+			if (mPointImpulseLUQ[i] != mQ[i])
+			{
+				same = false;
+				break;
+			}
+		if (same)
+			return true;
+	}
+	Array<float> massMatrix;
+	ComputeMassMatrix(massMatrix);
+	mPointImpulseLU = massMatrix;
+	mPointImpulsePivots.clear();
+	mPointImpulseLUValid = sFactorizeLU(mPointImpulseLU, mNumDOFs, mPointImpulsePivots);
+	if (mPointImpulseLUValid)
+		mPointImpulseLUQ = mQ;
+	return mPointImpulseLUValid;
+}
+
+Vec3 ArticulatedSystem::GetLinkPointVelocity(uint inLink, Vec3Arg inWorldPoint) const
+{
+	Vec3 v = Vec3::sZero();
+	if (inLink >= mLinks.size() || mNumDOFs == 0)
+		return v;
+	Array<Vec3> axisWorld, jointWorld, linkCom;
+	Array<Mat44> linkRot;
+	ComputeDOFWorldFK(axisWorld, jointWorld, linkRot, linkCom);
+	for (uint k = 0; k < mNumDOFs; ++k)
+	{
+		if (mQd[k] == 0.0f)
+			continue;
+		const DOFInfo &dof = mDOFs[k];
+		if (!DescendantOrSelf(inLink, dof.mLink))
+			continue;
+		Vec3 jv = dof.mIsPrismatic ? axisWorld[k] : axisWorld[k].Cross(inWorldPoint - jointWorld[k]);
+		v += jv * mQd[k];
+	}
+	return v;
+}
+
+float ArticulatedSystem::GetLinkPointInverseMass(uint inLink, Vec3Arg inWorldPoint, Vec3Arg inDirection) const
+{
+	if (inLink >= mLinks.size() || mNumDOFs == 0 || !EnsurePointImpulseLU())
+		return 0.0f;
+	const float dirLen = inDirection.Length();
+	if (!(dirLen > 0.0f) || !std::isfinite(dirLen))
+		return 0.0f;
+	const Vec3 dir = inDirection / dirLen;
+	Array<Vec3> axisWorld, jointWorld, linkCom;
+	Array<Mat44> linkRot;
+	ComputeDOFWorldFK(axisWorld, jointWorld, linkRot, linkCom);
+	Array<float> rhs(mNumDOFs, 0.0f);
+	for (uint k = 0; k < mNumDOFs; ++k)
+	{
+		const DOFInfo &dof = mDOFs[k];
+		if (!DescendantOrSelf(inLink, dof.mLink))
+			continue;
+		Vec3 jv = dof.mIsPrismatic ? axisWorld[k] : axisWorld[k].Cross(inWorldPoint - jointWorld[k]);
+		rhs[k] = dir.Dot(jv);
+	}
+	Array<float> x = rhs;
+	sSolveLU(mPointImpulseLU, mPointImpulsePivots, mNumDOFs, x.data());
+	float sum = 0.0f;
+	for (uint k = 0; k < mNumDOFs; ++k)
+		sum += rhs[k] * x[k];
+	return (sum > 0.0f && std::isfinite(sum)) ? sum : 0.0f;
+}
+
+bool ArticulatedSystem::ApplyLinkImpulse(uint inLink, Vec3Arg inWorldPoint, Vec3Arg inImpulse)
+{
+	if (inLink >= mLinks.size() || mNumDOFs == 0 || !EnsurePointImpulseLU())
+		return false;
+	if (!std::isfinite(inImpulse.GetX()) || !std::isfinite(inImpulse.GetY()) || !std::isfinite(inImpulse.GetZ()))
+		return false;
+	Array<Vec3> axisWorld, jointWorld, linkCom;
+	Array<Mat44> linkRot;
+	ComputeDOFWorldFK(axisWorld, jointWorld, linkRot, linkCom);
+	Array<float> rhs(mNumDOFs, 0.0f);
+	for (uint k = 0; k < mNumDOFs; ++k)
+	{
+		const DOFInfo &dof = mDOFs[k];
+		if (!DescendantOrSelf(inLink, dof.mLink))
+			continue;
+		Vec3 jv = dof.mIsPrismatic ? axisWorld[k] : axisWorld[k].Cross(inWorldPoint - jointWorld[k]);
+		rhs[k] = inImpulse.Dot(jv);
+	}
+	sSolveLU(mPointImpulseLU, mPointImpulsePivots, mNumDOFs, rhs.data());
+	for (uint k = 0; k < mNumDOFs; ++k)
+		mQd[k] += rhs[k];
+	return true;
 }
 
 namespace

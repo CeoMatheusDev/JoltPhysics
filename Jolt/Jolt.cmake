@@ -368,6 +368,8 @@ set(JOLT_PHYSICS_SRC_FILES
 	${JOLT_PHYSICS_ROOT}/Physics/Constraints/SwingTwistConstraint.h
 	${JOLT_PHYSICS_ROOT}/Physics/Constraints/TwoBodyConstraint.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/Constraints/TwoBodyConstraint.h
+	${JOLT_PHYSICS_ROOT}/Physics/Articulation/ArticulatedFEMCoupler.cpp
+	${JOLT_PHYSICS_ROOT}/Physics/Articulation/ArticulatedFEMCoupler.h
 	${JOLT_PHYSICS_ROOT}/Physics/Articulation/ArticulatedSystem.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/Articulation/ArticulatedSystem.h
 	${JOLT_PHYSICS_ROOT}/Physics/Deformable/FEMBody.cpp
