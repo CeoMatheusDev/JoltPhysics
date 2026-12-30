@@ -18,6 +18,7 @@
 #include <Jolt/Physics/Deformable/FEMBody.h>
 #include <Jolt/Physics/SDF/SignedDistanceField.h>
 #include <Jolt/Physics/Articulation/ArticulatedSystem.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <cstdio>
 #include <chrono>
 #include <cmath>
@@ -133,14 +134,13 @@ static void sBenchSDF()
 	printf("SDF sphere: build %.2f ms (%zu bytes), 200k sample+gradient %.3f ms (%.0f ns/query, sink=%.3f)\n", t1 - t0, sdf->GetMemoryBytes(), t2 - t1, (t2 - t1) * 1e6 / 200000.0, acc.Length());
 }
 
-static void sBenchArticulation()
+static void sMakeArticulationChain(ArticulatedSystem &system, int inNumLinks, EArticulationSolver inSolver)
 {
-	ArticulatedSystem system;
+	system.SetSolver(inSolver);
 	ArticulatedLink base;
 	base.mMass = 0.0f; base.mParent = -1; base.mJointType = EArticulationJointType::Fixed;
 	system.AddLink(base);
-	const int numLinks = 30;
-	for (int i = 0; i < numLinks; ++i)
+	for (int i = 0; i < inNumLinks; ++i)
 	{
 		ArticulatedLink link;
 		link.mMass = 1.0f;
@@ -157,12 +157,32 @@ static void sBenchArticulation()
 		system.AddLink(link);
 		system.SetPosition(system.GetNumDOFs() - 1, 0.1f * float(i + 1));
 	}
-	const int numSteps = 1000;
+}
+
+static void sBenchArticulationSolver(int inNumLinks, EArticulationSolver inSolver, int inNumSteps)
+{
+	ArticulatedSystem system;
+	sMakeArticulationChain(system, inNumLinks, inSolver);
+	// Warm-up + sanity (finite KE) before timing.
+	for (int s = 0; s < 10; ++s)
+		system.Step(1.0f / 480.0f);
 	double t0 = sNowMs();
-	for (int s = 0; s < numSteps; ++s)
+	for (int s = 0; s < inNumSteps; ++s)
 		system.Step(1.0f / 480.0f);
 	double t1 = sNowMs();
-	printf("Articulation chain %d links: %.4f ms/step (KE=%.3f)\n", numLinks, (t1 - t0) / numSteps, system.GetKineticEnergy());
+	printf("Articulation chain %3d links %-16s: %.4f ms/step (KE=%.3f)\n", inNumLinks,
+		inSolver == EArticulationSolver::FeatherstoneABA ? "FeatherstoneABA" : "DenseJacobian",
+		(t1 - t0) / inNumSteps, system.GetKineticEnergy());
+}
+
+static void sBenchArticulation()
+{
+	sBenchArticulationSolver(30, EArticulationSolver::JacobianMassMatrix, 1000);
+	sBenchArticulationSolver(30, EArticulationSolver::FeatherstoneABA, 1000);
+	sBenchArticulationSolver(100, EArticulationSolver::JacobianMassMatrix, 200);
+	sBenchArticulationSolver(100, EArticulationSolver::FeatherstoneABA, 1000);
+	sBenchArticulationSolver(200, EArticulationSolver::JacobianMassMatrix, 25);
+	sBenchArticulationSolver(200, EArticulationSolver::FeatherstoneABA, 1000);
 }
 
 int main()

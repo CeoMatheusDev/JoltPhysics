@@ -188,7 +188,9 @@ cmake --build build --target AdvancedPhysicsBenchmark && ./build/AdvancedPhysics
 | FEM box 10×10×10 (1331 verts, 6000 tets) | 1.72 ms/step |
 | SDF sphere build (cell 0.04) | 9.0 ms, 7.1 MB grid |
 | SDF sample+gradient | 285 ns/query (200k queries) |
-| Articulation chain (30 links) | 0.24 ms/step (dense solver; ABA is O(n) and faster for large trees, same integrator) |
+| Articulation 30-link chain: dense Jacobian / Featherstone ABA | 0.287 / 0.050 ms/step |
+| Articulation 100-link chain: dense / ABA | 45.3 / 0.140 ms/step |
+| Articulation 200-link chain: dense / ABA | 797 / 0.278 ms/step (O(n³) vs O(n) scaling confirmed) |
 
 Performance notes / known costs: SPH neighbour search goes through a hash map
 per cell lookup (27 cell lookups/particle/pass); a sorted-cell or dense-grid
