@@ -39,6 +39,13 @@ JPH_IMPLEMENT_SERIALIZABLE_VIRTUAL(SDFShapeSettings)
 	JPH_ADD_ATTRIBUTE(SDFShapeSettings, mDimY)
 	JPH_ADD_ATTRIBUTE(SDFShapeSettings, mDimZ)
 	JPH_ADD_ATTRIBUTE(SDFShapeSettings, mValues)
+	JPH_ADD_ATTRIBUTE(SDFShapeSettings, mBandWidth)
+	JPH_ADD_ATTRIBUTE(SDFShapeSettings, mBlockDimX)
+	JPH_ADD_ATTRIBUTE(SDFShapeSettings, mBlockDimY)
+	JPH_ADD_ATTRIBUTE(SDFShapeSettings, mBlockDimZ)
+	JPH_ADD_ATTRIBUTE(SDFShapeSettings, mBlockStates)
+	JPH_ADD_ATTRIBUTE(SDFShapeSettings, mBlockOffsets)
+	JPH_ADD_ATTRIBUTE(SDFShapeSettings, mBandValues)
 	JPH_ADD_ATTRIBUTE(SDFShapeSettings, mCenterOfMass)
 	JPH_ADD_ATTRIBUTE(SDFShapeSettings, mDensity)
 }
@@ -51,6 +58,11 @@ SDFShapeSettings::SDFShapeSettings(const SignedDistanceField *inField, float inD
 void SDFShapeSettings::SetField(const SignedDistanceField *inField)
 {
 	mValues.clear();
+	mBandWidth = 0.0f;
+	mBlockDimX = mBlockDimY = mBlockDimZ = 0;
+	mBlockStates.clear();
+	mBlockOffsets.clear();
+	mBandValues.clear();
 	mDimX = mDimY = mDimZ = 0;
 	mCellSize = 0.0f;
 	mBoundsMin = Vec3::sZero();
@@ -63,18 +75,42 @@ void SDFShapeSettings::SetField(const SignedDistanceField *inField)
 	mDimX = inField->GetDimension(0);
 	mDimY = inField->GetDimension(1);
 	mDimZ = inField->GetDimension(2);
-	mValues = inField->GetValues();
+	if (inField->IsNarrowBand())
+	{
+		mBandWidth = inField->GetBandWidth();
+		mBlockDimX = inField->GetBlockDimension(0);
+		mBlockDimY = inField->GetBlockDimension(1);
+		mBlockDimZ = inField->GetBlockDimension(2);
+		mBlockStates = inField->GetBlockStates();
+		mBlockOffsets = inField->GetBlockOffsets();
+		mBandValues = inField->GetBandValues();
+	}
+	else
+	{
+		mValues = inField->GetValues();
+	}
 	mCenterOfMass = inField->GetBounds().GetCenter();
 }
 
 Ref<SignedDistanceField> SDFShapeSettings::GetField() const
 {
-	if (mValues.empty() || mCellSize <= 0.0f || mDimX == 0 || mDimY == 0 || mDimZ == 0)
+	if (mCellSize <= 0.0f || mDimX == 0 || mDimY == 0 || mDimZ == 0)
 		return nullptr;
 	Ref<SignedDistanceField> field = new SignedDistanceField;
 	uint32 dims[3] = { mDimX, mDimY, mDimZ };
-	if (!field->SetRawData(AABox(mBoundsMin, mBoundsMax), mCellSize, dims, mValues.data(), mValues.size()))
-		return nullptr;
+	if (mBandWidth > 0.0f)
+	{
+		uint32 blockDims[3] = { mBlockDimX, mBlockDimY, mBlockDimZ };
+		if (!field->SetBandData(AABox(mBoundsMin, mBoundsMax), mCellSize, dims, mBandWidth, blockDims, mBlockStates.data(), mBlockOffsets.data(), mBandValues.data(), mBlockStates.size(), mBandValues.size()))
+			return nullptr;
+	}
+	else
+	{
+		if (mValues.empty())
+			return nullptr;
+		if (!field->SetRawData(AABox(mBoundsMin, mBoundsMax), mCellSize, dims, mValues.data(), mValues.size()))
+			return nullptr;
+	}
 	return field;
 }
 
@@ -120,7 +156,6 @@ void SDFShape::ComputeCachedProperties(float inDensity)
 	mMassProperties.mInertia = Mat44::sIdentity();
 	if (!mField || !mField->IsValid())
 		return;
-	const Array<float> &values = mField->GetValues();
 	uint32 dx = mField->GetDimension(0), dy = mField->GetDimension(1), dz = mField->GetDimension(2);
 	float cell = mField->GetCellSize();
 	float cellVol = cell * cell * cell;
@@ -133,7 +168,7 @@ void SDFShape::ComputeCachedProperties(float inDensity)
 		for (uint y = 0; y < dy; ++y)
 			for (uint x = 0; x < dx; ++x)
 			{
-				float v = values[x + dx * (y + dy * z)];
+				float v = mField->GetNodeValue(x, y, z);
 				if (v < minValue)
 					minValue = v;
 				if (v >= 0.0f)
@@ -191,7 +226,6 @@ void SDFShape::GetSubmergedVolume(Mat44Arg inCenterOfMassTransform, Vec3Arg inSc
 		return;
 	float scaleVol = std::fabs(inScale.GetX() * inScale.GetY() * inScale.GetZ());
 	outTotalVolume = mVolume * scaleVol;
-	const Array<float> &values = mField->GetValues();
 	uint32 dx = mField->GetDimension(0), dy = mField->GetDimension(1), dz = mField->GetDimension(2);
 	float cell = mField->GetCellSize();
 	float cellVol = cell * cell * cell * scaleVol;
@@ -208,7 +242,7 @@ void SDFShape::GetSubmergedVolume(Mat44Arg inCenterOfMassTransform, Vec3Arg inSc
 		for (uint y = 0; y < dy; y += stride)
 			for (uint x = 0; x < dx; x += stride)
 			{
-				float v = values[x + dx * (y + dy * z)];
+				float v = mField->GetNodeValue(x, y, z);
 				if (v >= 0.0f)
 					continue;
 				Vec3 fieldP(origin.GetX() + cell * float(x), origin.GetY() + cell * float(y), origin.GetZ() + cell * float(z));

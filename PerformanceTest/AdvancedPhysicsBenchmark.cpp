@@ -163,6 +163,22 @@ static void sBenchSDF()
 	}
 	double t2 = sNowMs();
 	printf("SDF sphere: build %.2f ms (%zu bytes), 200k sample+gradient %.3f ms (%.0f ns/query, sink=%.3f)\n", t1 - t0, sdf->GetMemoryBytes(), t2 - t1, (t2 - t1) * 1e6 / 200000.0, acc.Length());
+
+	// Narrow-band variant of the same field (band 0.2 world units): memory and
+	// query cost should be comparable near the surface at a fraction of the bytes.
+	Ref<SignedDistanceField> band = SignedDistanceField::sCreateSphere(2.0f, 0.04f, 0.4f, 0.2f);
+	if (band)
+	{
+		Vec3 bacc = Vec3::sZero();
+		for (int i = 0; i < 200000; ++i)
+		{
+			Vec3 p(0.001f * (i % 4000) - 2.0f, 0.001f * ((i / 7) % 4000) - 2.0f, 0.001f * ((i / 13) % 4000) - 2.0f);
+			bacc += band->SampleGradient(p) * band->Sample(p);
+		}
+		double t3 = sNowMs();
+		printf("SDF sphere narrow-band (0.2): %zu bytes (%.1f%% of dense, %zu stored nodes), 200k sample+gradient %.3f ms (%.0f ns/query, sink=%.3f)\n",
+			band->GetMemoryBytes(), 100.0 * double(band->GetMemoryBytes()) / double(sdf->GetMemoryBytes()), band->GetStoredNodeCount(), t3 - t2, (t3 - t2) * 1e6 / 200000.0, bacc.Length());
+	}
 }
 
 static void sMakeArticulationChain(ArticulatedSystem &system, int inNumLinks, EArticulationSolver inSolver)

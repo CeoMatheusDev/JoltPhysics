@@ -36,7 +36,13 @@ public:
 	Vec3					mBoundsMax = Vec3::sZero();
 	float					mCellSize = 0.0f;
 	uint32					mDimX = 0, mDimY = 0, mDimZ = 0;
-	Array<float>			mValues;
+	Array<float>			mValues;						///< Dense node values (empty in narrow-band mode)
+	// Narrow-band grid data (mirrors SignedDistanceField; empty in dense mode)
+	float					mBandWidth = 0.0f;
+	uint32					mBlockDimX = 0, mBlockDimY = 0, mBlockDimZ = 0;
+	Array<uint32>			mBlockStates;
+	Array<uint32>			mBlockOffsets;
+	Array<float>			mBandValues;
 	Vec3					mCenterOfMass = Vec3::sZero();	///< COM offset in field space (defaults to bounds center when zero-size at Create)
 	float					mDensity = 1000.0f;
 };
@@ -52,9 +58,12 @@ public:
 /// convex shapes use an iterative support-point deepest-penetration solver
 /// against the SDF (exact for spheres), shape casts march the SDF
 /// (exact for spheres, bounding-sphere conservative for other convex
-/// shapes), and non-convex partners fall back to a bounding-sphere contact.
-/// Ray casts sphere-march with bisection refinement. Soft-body vertices are
-/// pushed out through CollideSoftBodyVertices.
+/// shapes), compound/decorated partners are decomposed per-leaf through
+/// CollideShapeVsShapePerLeaf, triangle-soup partners (Mesh, HeightField,
+/// SoftBody, Plane) are sampled against the field, and SDF-vs-SDF samples
+/// near-surface grid nodes. Ray casts sphere-march with bisection
+/// refinement. Soft-body vertices are pushed out through
+/// CollideSoftBodyVertices.
 class JPH_EXPORT SDFShape final : public Shape
 {
 public:

@@ -450,6 +450,139 @@ TEST_SUITE("SDFTests")
 		CHECK_APPROX_EQUAL(sdf.Sample(Vec3::sZero()), FLT_MAX, 0.0f);
 		CHECK(!sdf.BuildFromFunction(AABox(Vec3(-1, -1, -1), Vec3(1, 1, 1)), 0.0f, [](Vec3Arg p) { return p.Length() - 1.0f; }));
 	}
+
+	TEST_CASE("TestNarrowBandSphereValues")
+	{
+		Ref<SignedDistanceField> dense = SignedDistanceField::sCreateSphere(1.0f, 0.05f, 0.6f);
+		Ref<SignedDistanceField> band = SignedDistanceField::sCreateSphere(1.0f, 0.05f, 0.6f, 0.25f);
+		CHECK(dense != nullptr);
+		CHECK(band != nullptr);
+		if (dense == nullptr || band == nullptr)
+			return;
+		CHECK(!dense->IsNarrowBand());
+		CHECK(band->IsNarrowBand());
+		CHECK_APPROX_EQUAL(band->GetBandWidth(), 0.25f, 1e-6f);
+		CHECK(band->IsValid());
+		// Saturated far from the surface
+		CHECK_APPROX_EQUAL(band->Sample(Vec3::sZero()), -0.25f, 0.01f);
+		CHECK_APPROX_EQUAL(band->Sample(Vec3(1.55f, 1.55f, 1.55f)), 0.25f, 0.01f); // corner blocks are outside
+		// Exact (trilinear) near the surface
+		CHECK_APPROX_EQUAL(band->Sample(Vec3(0.85f, 0, 0)), -0.15f, 0.03f);
+		CHECK_APPROX_EQUAL(band->Sample(Vec3(1.0f, 0, 0)), 0.0f, 0.03f);
+		CHECK_APPROX_EQUAL(band->Sample(Vec3(1.1f, 0, 0)), 0.1f, 0.03f);
+		// Parity with the dense field inside the band
+		for (Vec3 pt : { Vec3(0.9f, 0.1f, 0), Vec3(0, 1.05f, 0.2f), Vec3(-0.8f, -0.7f, 0.3f) })
+			CHECK_APPROX_EQUAL(band->Sample(pt), dense->Sample(pt), 0.03f);
+		// Gradient near the surface remains radial
+		CHECK_APPROX_EQUAL(band->SampleGradient(Vec3(0, 1, 0)), Vec3::sAxisY(), 0.15f);
+		// Node values saturate consistently with Sample
+		CHECK(band->GetNodeValue(32, 32, 32) < 0.0f);
+		CHECK_APPROX_EQUAL(band->GetNodeValue(32, 32, 32), -0.25f, 0.01f);
+	}
+
+	TEST_CASE("TestNarrowBandMemory")
+	{
+		Ref<SignedDistanceField> dense = SignedDistanceField::sCreateSphere(1.0f, 0.05f, 1.6f);
+		Ref<SignedDistanceField> band = SignedDistanceField::sCreateSphere(1.0f, 0.05f, 1.6f, 0.25f);
+		CHECK(dense != nullptr);
+		CHECK(band != nullptr);
+		if (dense == nullptr || band == nullptr)
+			return;
+		// With generous padding the band stores a small fraction of the dense grid
+		CHECK(band->GetStoredNodeCount() * 4 < dense->GetStoredNodeCount());
+		CHECK(band->GetMemoryBytes() * 4 < dense->GetMemoryBytes());
+		CHECK_APPROX_EQUAL(band->Sample(Vec3(2.5f, 0, 0)), 0.25f, 0.02f);
+		CHECK_APPROX_EQUAL(band->Sample(Vec3::sZero()), -0.25f, 0.02f);
+		CHECK_APPROX_EQUAL(band->Sample(Vec3(1.0f, 0, 0)), 0.0f, 0.03f);
+	}
+
+	TEST_CASE("TestNarrowBandTriangles")
+	{
+		const float h = 0.5f;
+		Float3 verts[8] = { Float3(-h,-h,-h), Float3(h,-h,-h), Float3(h,h,-h), Float3(-h,h,-h),
+		                    Float3(-h,-h, h), Float3(h,-h, h), Float3(h,h, h), Float3(-h,h, h) };
+		uint32 indices[36] = { 0,1,2, 0,2,3, 5,4,7, 5,7,6, 4,0,3, 4,3,7, 1,5,6, 1,6,2, 3,2,6, 3,6,7, 4,5,1, 4,1,0 };
+		Ref<SignedDistanceField> band = new SignedDistanceField;
+		CHECK(band->BuildFromTriangles(verts, 8, indices, 36, 0.05f, 0.4f, 0.2f));
+		CHECK(band->IsNarrowBand());
+		CHECK_APPROX_EQUAL(band->Sample(Vec3(0, 0, 0)), -0.2f, 0.02f);      // deep inside: saturated
+		CHECK_APPROX_EQUAL(band->Sample(Vec3(0.55f, 0, 0)), 0.05f, 0.04f);   // near face: exact
+		CHECK_APPROX_EQUAL(band->Sample(Vec3(0.8f, 0, 0)), 0.2f, 0.03f);     // outside band: saturated
+	}
+
+	TEST_CASE("TestNarrowBandBinaryRoundTrip")
+	{
+		Ref<SignedDistanceField> band = SignedDistanceField::sCreateSphere(1.0f, 0.1f, 0.4f, 0.3f);
+		CHECK(band != nullptr);
+		if (band == nullptr)
+			return;
+		std::stringstream data;
+		{
+			StreamOutWrapper out(data);
+			band->SaveBinaryState(out);
+		}
+		SignedDistanceField restored;
+		{
+			StreamInWrapper in(data);
+			CHECK(restored.RestoreBinaryState(in));
+		}
+		CHECK(restored.IsNarrowBand());
+		CHECK_APPROX_EQUAL(restored.GetBandWidth(), 0.3f, 1e-6f);
+		for (Vec3 pt : { Vec3(0, 0, 0), Vec3(1.0f, 0, 0), Vec3(0.9f, 0.2f, 0), Vec3(1.3f, 0, 0) })
+			CHECK_APPROX_EQUAL(restored.Sample(pt), band->Sample(pt), 1e-5f);
+
+		// Truncated stream must fail closed
+		std::string truncated = data.str().substr(0, 12);
+		std::stringstream tdata(truncated);
+		SignedDistanceField bad;
+		StreamInWrapper tin(tdata);
+		CHECK(!bad.RestoreBinaryState(tin));
+		CHECK(!bad.IsValid());
+	}
+
+	TEST_CASE("TestSDFBinaryV1Compat")
+	{
+		// Hand-written version-1 stream (legacy dense layout) must still restore
+		std::stringstream data;
+		{
+			StreamOutWrapper out(data);
+			uint32 version = 1;
+			out.Write(version);
+			float cellSize = 0.5f;
+			out.Write(cellSize);
+			out.Write(uint32(3));
+			out.Write(uint32(3));
+			out.Write(uint32(3));
+			out.Write(Vec3(-0.5f, -0.5f, -0.5f));
+			out.Write(Vec3(0.5f, 0.5f, 0.5f));
+			Array<float> values;
+			values.resize(27);
+			for (float &v : values)
+				v = 0.25f;
+			out.Write(values);
+		}
+		SignedDistanceField field;
+		StreamInWrapper in(data);
+		CHECK(field.RestoreBinaryState(in));
+		CHECK(!field.IsNarrowBand());
+		CHECK_APPROX_EQUAL(field.Sample(Vec3::sZero()), 0.25f, 1e-5f);
+	}
+
+	TEST_CASE("TestNarrowBandInvalidData")
+	{
+		SignedDistanceField bad;
+		uint32 dims[3] = { 8, 8, 8 };
+		uint32 blockDims[3] = { 1, 1, 1 };
+		uint32 states[1] = { 2 };
+		uint32 offsets[1] = { 0 };
+		float vals[4] = { 0, 0, 0, 0 };
+		// A stored block needs 512 values, not 4
+		CHECK(!bad.SetBandData(AABox(Vec3(-1, -1, -1), Vec3(1, 1, 1)), 0.25f, dims, 0.5f, blockDims, states, offsets, vals, 1, 4));
+		CHECK(!bad.IsValid());
+		// Wrong block dimensions also rejected
+		uint32 wrongBlockDims[3] = { 2, 1, 1 };
+		CHECK(!bad.SetBandData(AABox(Vec3(-1, -1, -1), Vec3(1, 1, 1)), 0.25f, dims, 0.5f, wrongBlockDims, states, offsets, vals, 1, 512));
+	}
 }
 
 TEST_SUITE("ArticulationTests")
@@ -883,6 +1016,52 @@ TEST_SUITE("SDFShapeTests")
 		const MotionProperties *mp = body.GetMotionPropertiesUnchecked();
 		if (mp != nullptr)
 			CHECK(mp->GetLinearVelocity().Length() < 0.25f); // settled
+	}
+
+	TEST_CASE("TestSDFShapeNarrowBand")
+	{
+		Ref<SignedDistanceField> sdf = SignedDistanceField::sCreateSphere(1.0f, 0.05f, 0.6f, 0.3f);
+		CHECK(sdf != nullptr);
+		if (sdf == nullptr)
+			return;
+		SDFShapeSettings settings(sdf);
+		RefConst<Shape> sdfShape = settings.Create().Get();
+		CHECK(sdfShape != nullptr);
+		if (sdfShape == nullptr)
+			return;
+		const SDFShape *shape = static_cast<const SDFShape *>(sdfShape.GetPtr());
+		CHECK(shape->GetField() != nullptr);
+		if (shape->GetField() != nullptr)
+			CHECK(shape->GetField()->IsNarrowBand());
+		// Volume must count saturated inside blocks correctly
+		CHECK_APPROX_EQUAL(sdfShape->GetVolume(), 4.18879f, 0.6f);
+		// Same overlap as the dense test: sphere centre at x=1.2, depth 0.3 (inside the band)
+		RefConst<Shape> sphere = new SphereShape(0.5f);
+		ClosestHitCollisionCollector<CollideShapeCollector> collector;
+		CollideShapeSettings cs;
+		CollisionDispatch::sCollideShapeVsShape(sphere, sdfShape, Vec3::sOne(), Vec3::sOne(), Mat44::sTranslation(Vec3(1.2f, 0, 0)), Mat44::sIdentity(), SubShapeIDCreator(), SubShapeIDCreator(), cs, collector);
+		CHECK(collector.HadHit());
+		if (collector.HadHit())
+			CHECK_APPROX_EQUAL(collector.mHit.mPenetrationDepth, 0.3f, 0.1f);
+		// Binary state round-trip preserves the band field
+		std::stringstream data;
+		{
+			StreamOutWrapper out(data);
+			sdfShape->SaveBinaryState(out);
+		}
+		Ref<Shape> restored;
+		{
+			StreamInWrapper in(data);
+			restored = Shape::sRestoreFromBinaryState(in).Get();
+		}
+		CHECK(restored != nullptr);
+		if (restored != nullptr)
+		{
+			const SDFShape *restoredShape = static_cast<const SDFShape *>(restored.GetPtr());
+			CHECK(restoredShape->GetField() != nullptr);
+			if (restoredShape->GetField() != nullptr)
+				CHECK(restoredShape->GetField()->IsNarrowBand());
+		}
 	}
 
 }
