@@ -2753,6 +2753,249 @@ TEST_SUITE("ArticulationFEMCouplingTests")
 	}
 }
 
+TEST_SUITE("AdvancedStressTests")
+{
+	TEST_CASE("TestSPHLLongDurationStability")
+	{
+		// Phase 4.5: 10 s of SPH settling must stay bounded and decay:
+		// no explosion, no NaNs, density near rest range throughout.
+		ParticleSystem::Settings settings;
+		settings.mMode = EParticleMode::SPH;
+		settings.mRestDensity = 1000.0f;
+		settings.mGasConstant = 100.0f;
+		settings.mViscosity = 0.05f;
+		settings.mSmoothingLength = 0.12f;
+		settings.mDamping = 1.0f;
+		ParticleSystem system(settings);
+		system.Reserve(512);
+		for (int z = 0; z < 4; ++z)
+			for (int y = 0; y < 4; ++y)
+				for (int x = 0; x < 6; ++x)
+					system.AddParticle(Vec3(0.06f * x, 0.12f + 0.06f * y, 0.06f * z), Vec3::sZero(), 0.216f, 0.03f);
+		ParticleSystem::PlaneCollider ground;
+		ground.mNormal = Vec3::sAxisY();
+		ground.mOffset = 0.0f;
+		ground.mFriction = 0.4f;
+		system.AddPlaneCollider(ground);
+
+		const float dt = 1.0f / 240.0f;
+		float maxKE = 0.0f;
+		for (int step = 0; step < 2400; ++step)
+		{
+			system.Step(dt);
+			maxKE = std::max(maxKE, system.GetKineticEnergy());
+			if ((step % 240) == 239)
+			{
+				for (uint i = 0; i < system.GetNumParticles(); ++i)
+				{
+					CHECK(sAllFinite(system.GetPosition(i)));
+					CHECK(system.GetPosition(i).GetY() > 0.005f); // resting on the plane, not sunk through
+				}
+			}
+		}
+		const float finalKE = system.GetKineticEnergy();
+		const float avgDensity = system.GetAverageDensity();
+		INFO("maxKE=", maxKE, " finalKE=", finalKE, " avgDensity=", avgDensity);
+		CHECK(maxKE < 500.0f); // drop of 0.12 m cannot legitimately exceed this
+		CHECK(finalKE < 5.0f); // damped to rest over 10 s
+		CHECK(avgDensity > 100.0f);
+		CHECK(avgDensity < 5000.0f);
+		CHECK(system.GetTotalMomentum().Length() < 1.0f);
+	}
+
+	TEST_CASE("TestFEMLongDurationSettle")
+	{
+		// Phase 4.5: 5 s drop-and-settle of a soft box: volume stays in a
+		// sane band, vertices remain finite, and the body comes to rest.
+		FEMBody::Settings settings;
+		settings.mGroundY = 0.0f;
+		FEMBody body(settings);
+		CHECK(body.CreateBoxGrid(Vec3(-0.3f, 0.5f, -0.3f), Vec3(0.3f, 1.1f, 0.3f), 6, 6, 6));
+		const float restVolume = body.GetCurrentVolume();
+		CHECK(restVolume > 0.1f);
+
+		const float dt = 1.0f / 240.0f;
+		float maxRatio = 1.0f, minRatio = 1.0f, maxSpeedEnd = 0.0f, meanSpeedEnd = 0.0f;
+		for (int step = 0; step < 1200; ++step)
+		{
+			body.Step(dt);
+			if ((step % 120) == 119)
+			{
+				const float ratio = body.GetCurrentVolume() / restVolume;
+				maxRatio = std::max(maxRatio, ratio);
+				minRatio = std::min(minRatio, ratio);
+				for (uint i = 0; i < body.GetNumVertices(); ++i)
+					CHECK(sAllFinite(body.GetVertexPosition(i)));
+			}
+		}
+		for (uint i = 0; i < body.GetNumVertices(); ++i)
+		{
+			const float sp = body.GetVertexVelocity(i).Length();
+			maxSpeedEnd = std::max(maxSpeedEnd, sp);
+			meanSpeedEnd += sp;
+		}
+		meanSpeedEnd /= float(std::max(1u, body.GetNumVertices()));
+		INFO("minRatio=", minRatio, " maxRatio=", maxRatio, " meanSpeedEnd=", meanSpeedEnd, " maxSpeedEnd=", maxSpeedEnd, " inverted=", body.GetLastStepInvertedElementCount());
+		CHECK(minRatio > 0.4f);
+		CHECK(maxRatio < 1.6f);
+		// Settled in bulk: explicit FEM keeps small elastic jitter at the
+		// ground contact (individual vertices may still move ~1 m/s), but
+		// the mean vertex speed must be near zero.
+		CHECK(meanSpeedEnd < 0.25f);
+		CHECK(maxSpeedEnd < 3.0f);
+		CHECK(body.GetLastStepInvertedElementCount() < 3);
+	}
+
+	TEST_CASE("TestArticulationLongDurationChain")
+	{
+		// Phase 4.5: a 12-link pendulum chain under gravity for 10 s must
+		// keep finite state and bounded (symplectic) energy drift.
+		ArticulatedSystem system;
+		system.SetGravity(Vec3(0, -9.81f, 0));
+		ArticulatedLink base;
+		base.mMass = 0.0f;
+		base.mParent = -1;
+		base.mJointType = EArticulationJointType::Fixed;
+		system.AddLink(base);
+		const int numLinks = 12;
+		for (int i = 0; i < numLinks; ++i)
+		{
+			ArticulatedLink link;
+			link.mMass = 0.5f;
+			link.mInertiaDiagonal = Vec3(0.01f, 0.01f, 0.01f);
+			link.mParent = i;
+			link.mJointType = EArticulationJointType::Revolute;
+			link.mAxis = Vec3::sAxisZ();
+			link.mParentAnchor = i == 0 ? Vec3::sZero() : Vec3(0, -0.5f, 0);
+			link.mChildAnchor = i == 0 ? Vec3(0, 1, 0) : Vec3(0, 0.5f, 0);
+			system.AddLink(link);
+		}
+		system.UpdateKinematics();
+		for (int k = 0; k < numLinks; ++k)
+			system.SetPosition(uint(k), 0.05f); // gentle uniform curl (0.6 rad cumulative)
+		system.UpdateKinematics();
+
+		auto totalEnergy = [&]() {
+			float pe = 0.0f;
+			for (int i = 1; i <= numLinks; ++i)
+				pe += 0.5f * 9.81f * system.GetLinkCenterOfMassPosition(uint(i)).GetY();
+			return pe + system.GetKineticEnergy();
+		};
+		const float e0 = totalEnergy();
+		const float dt = 1.0f / 480.0f;
+		for (int step = 0; step < 4800; ++step)
+		{
+			system.Step(dt);
+			if ((step % 480) == 479)
+			{
+				for (int k = 0; k < numLinks; ++k)
+				{
+					CHECK(std::isfinite(system.GetPosition(uint(k))));
+					CHECK(std::isfinite(system.GetVelocity(uint(k))));
+				}
+			}
+		}
+		const float e1 = totalEnergy();
+		INFO("E0=", e0, " E1=", e1);
+		CHECK(std::isfinite(system.GetKineticEnergy()));
+		// Symplectic integration: energy oscillates around its value
+		// (measured drift ~0.01 J over 10 s; bound kept loose for platform
+		// float variance). A violent IC (chain wrapped >360 degrees) shows
+		// large integration error in both solvers identically - that is
+		// truncation error, not solver dissipation (Phase 4.5 diagnosis).
+		CHECK(std::fabs(e1 - e0) < 0.1f * std::fabs(e0) + 1.0f);
+	}
+
+	TEST_CASE("TestExtremeParametersRobustness")
+	{
+		// Phase 4.5: degenerate/extreme inputs must not crash or produce
+		// non-finite state.
+		// Empty systems step cleanly.
+		ParticleSystem emptyParticles;
+		for (int s = 0; s < 5; ++s)
+			emptyParticles.Step(1.0f / 60.0f);
+		CHECK(emptyParticles.GetNumParticles() == 0);
+		FEMBody emptyFEM;
+		for (int s = 0; s < 5; ++s)
+			emptyFEM.Step(1.0f / 60.0f);
+		CHECK(emptyFEM.GetNumVertices() == 0);
+		ArticulatedSystem emptyArt;
+		ArticulatedLink baseLink;
+		baseLink.mParent = -1;
+		baseLink.mJointType = EArticulationJointType::Fixed;
+		emptyArt.AddLink(baseLink);
+		for (int s = 0; s < 5; ++s)
+			emptyArt.Step(1.0f / 60.0f);
+		CHECK(emptyArt.GetNumLinks() == 1);
+
+		// Degenerate (zero-volume) tet is rejected; body steps as empty.
+		FEMBody degenerate;
+		Array<Vec3> collinear = { Vec3(0, 0, 0), Vec3(1, 0, 0), Vec3(2, 0, 0), Vec3(3, 0, 0) };
+		Array<uint32> tetIdx = { 0, 1, 2, 3 };
+		CHECK(degenerate.SetMesh(collinear, tetIdx) == 0);
+		for (int s = 0; s < 5; ++s)
+			degenerate.Step(1.0f / 60.0f);
+
+		// Absurd launch velocity is clamped by the FEM speed safeguard.
+		FEMBody launched;
+		launched.CreateBoxGrid(Vec3(-0.15f, 0, -0.15f), Vec3(0.15f, 0.3f, 0.15f), 2, 2, 2);
+		FEMBody::Settings launchSettings = launched.GetSettings();
+		launchSettings.mGravity = Vec3::sZero();
+		launched.SetSettings(launchSettings);
+		for (uint i = 0; i < launched.GetNumVertices(); ++i)
+			launched.SetVertexVelocity(i, Vec3(300.0f, 0, 0));
+		float maxSpeed = 0.0f;
+		for (int s = 0; s < 120; ++s)
+		{
+			launched.Step(1.0f / 240.0f);
+			for (uint i = 0; i < launched.GetNumVertices(); ++i)
+			{
+				CHECK(sAllFinite(launched.GetVertexPosition(i)));
+				CHECK(std::fabs(launched.GetVertexPosition(i).GetX()) < 1000.0f);
+				maxSpeed = std::max(maxSpeed, launched.GetVertexVelocity(i).Length());
+			}
+		}
+		INFO("maxSpeedAfterClamp=", maxSpeed);
+		CHECK(maxSpeed < 150.0f); // 300 m/s launch clamped near the 100 m/s safeguard
+
+		// Single free particle: exact ballistic flight.
+		ParticleSystem::Settings pSettings;
+		pSettings.mMode = EParticleMode::SPH;
+		pSettings.mGravity = Vec3::sZero();
+		pSettings.mDamping = 0.0f;
+		ParticleSystem single(pSettings);
+		single.AddParticle(Vec3::sZero(), Vec3(1, 2, 3), 1.0f);
+		for (int s = 0; s < 240; ++s)
+			single.Step(1.0f / 240.0f);
+		CHECK(sAllFinite(single.GetPosition(0)));
+		CHECK_APPROX_EQUAL(single.GetPosition(0).GetX(), 1.0f, 0.02f);
+		CHECK_APPROX_EQUAL(single.GetPosition(0).GetY(), 2.0f, 0.02f);
+		CHECK_APPROX_EQUAL(single.GetPosition(0).GetZ(), 3.0f, 0.02f);
+
+		// Pendulum with an absurd angular kick stays finite.
+		ArticulatedSystem pendulum;
+		pendulum.SetGravity(Vec3(0, -9.81f, 0));
+		ArticulatedLink pBase;
+		pBase.mParent = -1;
+		pBase.mJointType = EArticulationJointType::Fixed;
+		pendulum.AddLink(pBase);
+		ArticulatedLink pLink;
+		pLink.mMass = 1.0f;
+		pLink.mInertiaDiagonal = Vec3(0.01f, 0.01f, 0.01f);
+		pLink.mParent = 0;
+		pLink.mJointType = EArticulationJointType::Revolute;
+		pLink.mAxis = Vec3::sAxisZ();
+		pLink.mChildAnchor = Vec3(0, 1, 0);
+		pendulum.AddLink(pLink);
+		pendulum.SetVelocity(0, 100.0f);
+		for (int s = 0; s < 240; ++s)
+			pendulum.Step(1.0f / 240.0f);
+		CHECK(std::isfinite(pendulum.GetPosition(0)));
+		CHECK(std::isfinite(pendulum.GetVelocity(0)));
+		CHECK(std::isfinite(pendulum.GetKineticEnergy()));
+	}
+}
+
 TEST_SUITE("AdvancedSerializationTests")
 {
 	TEST_CASE("TestParticleSystemObjectStream")
