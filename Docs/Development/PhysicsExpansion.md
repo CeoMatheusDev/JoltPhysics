@@ -146,9 +146,19 @@ through documented hooks (velocity fields, pin targets, SDF colliders).
   Note both solvers share the semi-implicit Euler integrator, which drifts ~7%
   energy over 2 s on a double pendulum at 1/480 s — measured, identical for both
   solvers, not ABA-introduced.
-- **Link-vs-body collision** (Phase 2.4): optional per-link collision sphere;
-  contacts resolved by one-way generalized position/velocity projection along the
-  contact Jacobian (bodies are not pushed by links — documented limitation).
+- **Link-vs-body collision** (Phase 2.4 one-way projection; Phase 2.6 two-way):
+  optional per-link collision sphere; contacts resolved with sequential impulses
+  in both directions — generalized impulse `M⁻¹Jᵀλ` on the articulation (dense
+  mass matrix LU-factorized once per contacting step; accelerations still use
+  the selected solver) and `−λ` on the body, with latched restitution
+  (max-combined), sqrt-combined friction, Baumgarte bias (capped at 3 m/s —
+  generalized coordinates amplify separation-velocity targets) and
+  inverse-effective-mass position splits. A graze guard skips
+  ill-conditioned contacts (e.g. sphere pole on a revolute link against a
+  static body) whose generalized response would scale as `1/|J_n|` and inject
+  energy; systems >256 DOF or with singular `M` fall back to the legacy
+  one-way projection. Momentum/restitution-split and friction-drag tests
+  validate the effective-mass path.
 - Verified: pendulum period & energy conservation, double-pendulum energy,
   prismatic free-fall, motor tracking + limit clamping, spherical joint stability,
   mass-matrix symmetry/positivity.
@@ -207,9 +217,11 @@ above are single-threaded reference numbers.
   push-out, pendulum period+energy, double pendulum, prismatic fall, motor+limits,
   spherical stability, compute-backend fallback), plus SDFShapeTests (6),
   ParticleBodyCouplingTests (7), FEMBodyCouplingTests (5), ArticulationABATests (6)
-  and AdvancedSerializationTests (4) from Phases 2.1–2.5.
-- Full suite (Debug and Release): **828 test cases, all passing**
-  (Debug 1,045,690 / Release 1,048,006 assertions), no regressions in
+  and AdvancedSerializationTests (4) from Phases 2.1–2.5, plus
+  AdvancedRobustnessTests (4) and three two-way link-collision cases in
+  ArticulationABATests (Phase 2.6).
+- Full suite (Debug and Release): **835 test cases, all passing**
+  (Debug 1,045,914 / Release 1,048,727 assertions), no regressions in
   pre-existing tests.
 - Phase 2.5: `ParticleSystem`, `FEMBody`, `SignedDistanceField` and
   `ArticulatedSystem` are `SerializableObject` + `RefTarget` types with RTTI
@@ -242,9 +254,8 @@ Modified: `Jolt/Jolt.cmake` (source list), `UnitTests/UnitTests.cmake`,
 1. GPU particle kernels via existing `ComputeSystem` (+ CUDA/HIP backends) with
    CPU/GPU parity tests and benchmarks (interface ready; only when GPU hardware
    is available to measure).
-2. ABA two-way link↔body impulses (operational-space inertia) to replace the
-   one-way generalized projection; exact non-convex↔SDF shape dispatch
-   (currently bounding-sphere fallback) and narrow-band/sparse SDF storage.
+2. Exact non-convex↔SDF shape dispatch (currently bounding-sphere fallback)
+   and narrow-band/sparse SDF storage.
 3. FEM: corotational or XPBD-tet hybrid for stiffer materials; self-collision.
 4. Numerical-robustness expansion: degenerate/extreme-input fuzz-style tests
    (zero/negative masses and radii, singular Jacobians, huge steps) across the
