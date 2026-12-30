@@ -89,6 +89,25 @@ static void sBenchSPH(JobSystem *inJobs, const char *inLabel)
 		system.Step(1.0f / 240.0f, inJobs);
 	double t1 = sNowMs();
 	printf("SPH %s: %u particles, %.3f ms/step (KE=%.3f, avgRho=%.1f)\n", inLabel, system.GetNumParticles(), (t1 - t0) / numSteps, system.GetKineticEnergy(), system.GetAverageDensity());
+
+	// Emulated-device backend (device buffers + kernels on host memory):
+	// measures staging/CSR overhead vs the in-place CPU passes. NOT a GPU
+	// measurement - no GPU hardware is available in this environment.
+	if (inJobs == nullptr)
+	{
+		ParticleSystem emu(settings);
+		for (int z = 0; z < 20; ++z)
+			for (int y = 0; y < 20; ++y)
+				for (int x = 0; x < 20; ++x)
+					emu.AddParticle(Vec3(spacing * x, 0.5f + spacing * y, spacing * z), Vec3::sZero(), mass, 0.04f);
+		emu.AddPlaneCollider(ground);
+		emu.SelectComputeBackend(EParticleComputeBackend::EmulatedDevice);
+		double e0 = sNowMs();
+		for (int s = 0; s < numSteps; ++s)
+			emu.Step(1.0f / 240.0f, nullptr);
+		double e1 = sNowMs();
+		printf("SPH emulated-device (host buffers, not GPU): %.3f ms/step (KE=%.3f, avgRho=%.1f)\n", (e1 - e0) / numSteps, emu.GetKineticEnergy(), emu.GetAverageDensity());
+	}
 }
 
 static void sBenchPBD()

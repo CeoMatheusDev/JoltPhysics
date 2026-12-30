@@ -11,6 +11,7 @@
 #include <Jolt/Math/Float3.h>
 #include <Jolt/Geometry/AABox.h>
 #include <Jolt/ObjectStream/SerializableObject.h>
+#include <Jolt/Physics/Particles/ParticleComputeBackend.h>
 #include <Jolt/Core/Reference.h>
 
 JPH_NAMESPACE_BEGIN
@@ -267,6 +268,14 @@ public:
 	SpatialHashGrid &	GetGrid() { return mGrid; }
 	const SpatialHashGrid & GetGrid() const { return mGrid; }
 
+	/// Select the compute backend for SPH passes (runtime choice; not serialized).
+	/// EmulatedDevice runs the SPH density/force passes through the device
+	/// kernels in ParticleComputeBackend (bit-identical neighbour order);
+	/// all other modes use the in-place CPU passes.
+	EParticleComputeBackend SelectComputeBackend(EParticleComputeBackend inRequested) { return mComputeBackend.SelectBackend(inRequested); }
+	const ParticleComputeBackend & GetComputeBackend() const { return mComputeBackend; }
+	ParticleComputeBackend & GetComputeBackend() { return mComputeBackend; }
+
 	/// SPH kernel helpers (exposed for testing / GPU shader parity).
 	static float		Poly6Kernel(float inDistSq, float inH);
 	static float		SpikyKernelGradientScale(float inDist, float inH);	///< dW/dr magnitude factor (without direction)
@@ -300,6 +309,7 @@ private:
 	Array<PlaneCollider>		mPlanes;
 	Array<const SignedDistanceField *> mSDFColliders;
 	SpatialHashGrid		mGrid;
+	ParticleComputeBackend mComputeBackend;
 	VelocityField		mVelocityField;
 };
 

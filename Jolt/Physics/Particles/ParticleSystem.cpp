@@ -530,6 +530,53 @@ void ParticleSystem::SolveSPH(float inDt, JobSystem *inJobSystem)
 	if (h <= 0.0f)
 		h = 0.1f;
 	RebuildGrid(h);
+	if (mComputeBackend.GetActiveBackend() == EParticleComputeBackend::EmulatedDevice)
+	{
+		// Emulated-device SPH passes: same kernels, same neighbour order
+		// (CSR built in grid-visit order), explicit buffer staging.
+		// Results match the CPU passes to float rounding (verified by test).
+		Array<uint> offsets, indices;
+		mComputeBackend.BuildNeighborCSR(*this, offsets, indices);
+		EmulatedDeviceBuffer bPosX, bPosY, bPosZ, bInvMass, bDensity, bPressure;
+		bPosX.Upload(mPosX.data(), n * sizeof(float));
+		bPosY.Upload(mPosY.data(), n * sizeof(float));
+		bPosZ.Upload(mPosZ.data(), n * sizeof(float));
+		bInvMass.Upload(mInvMass.data(), n * sizeof(float));
+		bDensity.Upload(mDensity.data(), n * sizeof(float));
+		bPressure.Upload(mPressure.data(), n * sizeof(float));
+		ParticleComputeBackend::KernelSPHDensity(bPosX.GetData(), bPosY.GetData(), bPosZ.GetData(), bInvMass.GetData(),
+			offsets.data(), indices.data(), n, h, mSettings.mRestDensity, mSettings.mGasConstant,
+			bDensity.GetData(), bPressure.GetData());
+		bDensity.Download(mDensity.data(), n * sizeof(float));
+		bPressure.Download(mPressure.data(), n * sizeof(float));
+		for (uint i = 0; i < n; ++i)
+			mForce[i] *= mInvMass[i]; // queued external forces (N) -> accelerations (matches CPU path)
+		EmulatedDeviceBuffer bVelX, bVelY, bVelZ, bAccX, bAccY, bAccZ;
+		bVelX.Upload(mVelX.data(), n * sizeof(float));
+		bVelY.Upload(mVelY.data(), n * sizeof(float));
+		bVelZ.Upload(mVelZ.data(), n * sizeof(float));
+		Array<float> accX(n), accY(n), accZ(n);
+		for (uint i = 0; i < n; ++i)
+		{
+			accX[i] = mForce[i].GetX();
+			accY[i] = mForce[i].GetY();
+			accZ[i] = mForce[i].GetZ();
+		}
+		bAccX.Upload(accX.data(), n * sizeof(float));
+		bAccY.Upload(accY.data(), n * sizeof(float));
+		bAccZ.Upload(accZ.data(), n * sizeof(float));
+		ParticleComputeBackend::KernelSPHForce(bPosX.GetData(), bPosY.GetData(), bPosZ.GetData(),
+			bVelX.GetData(), bVelY.GetData(), bVelZ.GetData(), bInvMass.GetData(),
+			bDensity.GetData(), bPressure.GetData(), offsets.data(), indices.data(), n, h,
+			mSettings.mViscosity, mSettings.mSurfaceTension, bAccX.GetData(), bAccY.GetData(), bAccZ.GetData());
+		bAccX.Download(accX.data(), n * sizeof(float));
+		bAccY.Download(accY.data(), n * sizeof(float));
+		bAccZ.Download(accZ.data(), n * sizeof(float));
+		for (uint i = 0; i < n; ++i)
+			mForce[i] = Vec3(accX[i], accY[i], accZ[i]);
+	}
+	else
+	{
 	// Density estimation (Poly6) + EOS pressure.
 	RunParallelRanges(inJobSystem, n, "ParticleSPH_Density", [&](uint begin, uint end) {
 		float h2 = h * h;
@@ -598,6 +645,7 @@ void ParticleSystem::SolveSPH(float inDt, JobSystem *inJobSystem)
 			mForce[i] += f;
 		}
 	});
+	} // end CPU passes
 	// Integrate with accumulated accelerations (pressure/viscosity/external; gravity added here).
 	for (uint i = 0; i < n; ++i)
 	{

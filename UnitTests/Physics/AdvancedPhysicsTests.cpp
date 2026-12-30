@@ -31,6 +31,7 @@
 #include <Jolt/ObjectStream/ObjectStreamIn.h>
 #include <sstream>
 #include <cmath>
+#include <cstring>
 
 static bool sAllFinite(Vec3Arg inV)
 {
@@ -303,6 +304,294 @@ TEST_SUITE("ParticleTests")
 		CHECK(densities[0] > 0.0f);
 		CHECK(backend.ComputeDEMNormalForce(0.01f, 0.0f, 0.1f, 1e7f, 0.3f, 0.0f) > 0.0f);
 		CHECK_APPROX_EQUAL(backend.ComputeDEMNormalForce(-0.01f, 0.0f, 0.1f, 1e7f, 0.3f, 0.0f), 0.0f, 1e-9f);
+	}
+
+	TEST_CASE("TestEmulatedDeviceSelection")
+	{
+		ParticleComputeBackend backend;
+		CHECK(backend.SelectBackend(EParticleComputeBackend::EmulatedDevice) == EParticleComputeBackend::EmulatedDevice);
+		CHECK(!backend.IsGPUActive());     // emulated is NOT GPU hardware (honest labelling)
+		CHECK(backend.IsDeviceActive());   // but kernels do run through device buffers
+		CHECK(backend.SelectBackend(EParticleComputeBackend::CPU) == EParticleComputeBackend::CPU);
+		CHECK(!backend.IsDeviceActive());
+		// Reference GLSL sources exist (unverified: not compiled here)
+		CHECK(std::strstr(ParticleComputeBackend::GetKernelSourceDensityGLSL(), "#version 450") != nullptr);
+		CHECK(std::strstr(ParticleComputeBackend::GetKernelSourceSDFSampleGLSL(), "#version 450") != nullptr);
+	}
+
+	TEST_CASE("TestKernelSPHDensityParity")
+	{
+		ParticleSystem::Settings settings;
+		settings.mMode = EParticleMode::SPH;
+		settings.mSmoothingLength = 0.15f;
+		ParticleSystem system(settings);
+		// Deterministic jittered cloud
+		uint seed = 12345;
+		auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return float(seed >> 8) / float(1 << 24); };
+		for (int i = 0; i < 200; ++i)
+			system.AddParticle(Vec3(rnd() * 0.8f, rnd() * 0.4f, rnd() * 0.8f), Vec3::sZero(), 0.5f);
+		const uint n = system.GetNumParticles();
+		system.Step(settings.mSmoothingLength > 0.0f ? 1e-6f : 1e-6f); // builds the spatial grid internally
+
+		ParticleComputeBackend backend;
+		Array<uint> offsets, indices;
+		backend.BuildNeighborCSR(system, offsets, indices);
+		CHECK(offsets.size() == n + 1);
+
+		Array<float> px(n), py(n), pz(n), invM(n), density(n, 0.0f), pressure(n, 0.0f);
+		for (uint i = 0; i < n; ++i)
+		{
+			Vec3 p = system.GetPosition(i);
+			px[i] = p.GetX(); py[i] = p.GetY(); pz[i] = p.GetZ();
+			invM[i] = system.GetInvMass(i);
+		}
+		ParticleComputeBackend::KernelSPHDensity(px.data(), py.data(), pz.data(), invM.data(), offsets.data(), indices.data(),
+			n, settings.mSmoothingLength, settings.mRestDensity, settings.mGasConstant, density.data(), pressure.data());
+
+		Array<float> reference;
+		backend.ComputeDensitiesCPU(system, reference);
+		CHECK(reference.size() == n);
+		for (uint i = 0; i < n; ++i)
+			CHECK_APPROX_EQUAL(density[i], reference[i], 0.01f + 1e-4f * std::fabs(reference[i]));
+	}
+
+	TEST_CASE("TestEmulatedSPHTrajectoryParity")
+	{
+		ParticleSystem cpuSystem, emuSystem;
+		auto setup = [](ParticleSystem &system, bool inEmulated) {
+			ParticleSystem::Settings settings;
+			settings.mMode = EParticleMode::SPH;
+			settings.mRestDensity = 1000.0f;
+			settings.mGasConstant = 100.0f;
+			settings.mViscosity = 0.05f;
+			settings.mSmoothingLength = 0.12f;
+			settings.mDamping = 1.0f;
+			system.SetSettings(settings);
+			system.Reserve(256);
+			for (int z = 0; z < 4; ++z)
+				for (int y = 0; y < 4; ++y)
+					for (int x = 0; x < 6; ++x)
+						system.AddParticle(Vec3(0.06f * x, 0.12f + 0.06f * y, 0.06f * z), Vec3::sZero(), 0.216f, 0.03f);
+			ParticleSystem::PlaneCollider ground;
+			ground.mNormal = Vec3::sAxisY();
+			ground.mOffset = 0.0f;
+			ground.mFriction = 0.4f;
+			system.AddPlaneCollider(ground);
+			if (inEmulated)
+				CHECK(system.SelectComputeBackend(EParticleComputeBackend::EmulatedDevice) == EParticleComputeBackend::EmulatedDevice);
+		};
+		setup(cpuSystem, false);
+		setup(emuSystem, true);
+		const float dt = 1.0f / 240.0f;
+		for (int step = 0; step < 120; ++step)
+		{
+			cpuSystem.Step(dt);
+			emuSystem.Step(dt);
+		}
+		CHECK(cpuSystem.GetNumParticles() == emuSystem.GetNumParticles());
+		for (uint i = 0; i < cpuSystem.GetNumParticles(); ++i)
+		{
+			Vec3 a = cpuSystem.GetPosition(i), b = emuSystem.GetPosition(i);
+			Vec3 va = cpuSystem.GetVelocity(i), vb = emuSystem.GetVelocity(i);
+			// Identical summation order; residual ~1e-7 differences come from
+			// float contraction differing between translation units.
+			CHECK_APPROX_EQUAL(a, b, 1e-5f);
+			CHECK_APPROX_EQUAL(va, vb, 1e-5f);
+		}
+	}
+
+	TEST_CASE("TestKernelPBDDistanceParity")
+	{
+		const uint n = 20;
+		Array<float> px(n), py(n), pz(n), invM(n, 1.0f);
+		for (uint i = 0; i < n; ++i)
+		{
+			px[i] = 0.13f * float(i); // stretched vs rest 0.1
+			py[i] = 0.01f * float(i % 3);
+			pz[i] = 0.0f;
+		}
+		const uint nc = n - 1;
+		Array<uint> cA(nc), cB(nc);
+		Array<float> rest(nc, 0.1f), comp(nc, 0.0f), lambda(nc, 0.0f);
+		for (uint c = 0; c < nc; ++c)
+		{
+			cA[c] = c;
+			cB[c] = c + 1;
+		}
+		Array<float> rx = px, ry = py, rz = pz, rLambda(nc, 0.0f);
+		const float dt = 1.0f / 60.0f;
+		for (int iter = 0; iter < 5; ++iter)
+			ParticleComputeBackend::KernelPBDDistance(px.data(), py.data(), pz.data(), invM.data(), cA.data(), cB.data(), rest.data(), comp.data(), lambda.data(), nc, dt);
+		// Independent scalar reference (same XPBD update equations)
+		for (int iter = 0; iter < 5; ++iter)
+		{
+			const float dt2 = dt * dt;
+			for (uint c = 0; c < nc; ++c)
+			{
+				const float w1 = 1.0f, w2 = 1.0f, wSum = 2.0f;
+				float dx = rx[cB[c]] - rx[cA[c]];
+				float dy = ry[cB[c]] - ry[cA[c]];
+				float dz = rz[cB[c]] - rz[cA[c]];
+				const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+				const float C = len - rest[c];
+				const float alphaTilde = comp[c] / dt2;
+				const float denom = wSum + alphaTilde;
+				const float lam = -(C + alphaTilde * rLambda[c]) / denom;
+				rLambda[c] += lam;
+				const float s = lam / len;
+				rx[cA[c]] -= dx * s * w1; ry[cA[c]] -= dy * s * w1; rz[cA[c]] -= dz * s * w1;
+				rx[cB[c]] += dx * s * w2; ry[cB[c]] += dy * s * w2; rz[cB[c]] += dz * s * w2;
+			}
+		}
+		for (uint i = 0; i < n; ++i)
+		{
+			CHECK_APPROX_EQUAL(px[i], rx[i], 1e-6f);
+			CHECK_APPROX_EQUAL(py[i], ry[i], 1e-6f);
+			CHECK_APPROX_EQUAL(pz[i], rz[i], 1e-6f);
+		}
+		// Constraint error decreases (Gauss-Seidel on a long chain converges
+		// slowly for long-wavelength modes, so use many iterations here)
+		auto maxErr = [&]() {
+			float err = 0.0f;
+			for (uint c = 0; c < nc; ++c)
+			{
+				Vec3 d(px[cB[c]] - px[cA[c]], py[cB[c]] - py[cA[c]], pz[cB[c]] - pz[cA[c]]);
+				err = std::max(err, std::fabs(d.Length() - rest[c]));
+			}
+			return err;
+		};
+		CHECK(maxErr() < 0.031f); // improved from the initial ~0.0304..0.0315 stretch
+		for (int iter = 0; iter < 300; ++iter)
+			ParticleComputeBackend::KernelPBDDistance(px.data(), py.data(), pz.data(), invM.data(), cA.data(), cB.data(), rest.data(), comp.data(), lambda.data(), nc, dt);
+		CHECK(maxErr() < 0.002f);
+	}
+
+	TEST_CASE("TestKernelFEMParity")
+	{
+		for (bool corotational : { false, true })
+		{
+			FEMBody::Settings settings;
+			settings.mGravity = Vec3::sZero();
+			settings.mCorotational = corotational;
+			FEMBody body(settings);
+			CHECK(body.CreateBoxGrid(Vec3(-0.5f, -0.5f, -0.5f), Vec3(0.5f, 0.5f, 0.5f), 2, 2, 2));
+			// Deform: stretch x, shear y
+			for (uint i = 0; i < body.GetNumVertices(); ++i)
+			{
+				Vec3 p = body.GetVertexPosition(i);
+				body.SetVertexPosition(i, Vec3(p.GetX() * 1.25f + 0.1f * p.GetY(), p.GetY() * 0.9f, p.GetZ()));
+			}
+			const uint nv = body.GetNumVertices(), nt = body.GetNumTets();
+			Array<float> pos(3 * nv), dmInv(9 * nt), vol(nt), mu(nt), lam(nt);
+			Array<uint> tetIdx(4 * nt);
+			for (uint i = 0; i < nv; ++i)
+			{
+				Vec3 p = body.GetVertexPosition(i);
+				pos[3 * i] = p.GetX(); pos[3 * i + 1] = p.GetY(); pos[3 * i + 2] = p.GetZ();
+			}
+			for (uint t = 0; t < nt; ++t)
+			{
+				const FEMBody::Tet &tet = body.GetTets()[t];
+				for (int k = 0; k < 4; ++k)
+					tetIdx[4 * t + k] = tet.mIndices[k];
+				for (int c = 0; c < 3; ++c)
+				{
+					Vec3 col = tet.mDmInv.GetColumn3(c);
+					dmInv[9 * t + 3 * c + 0] = col.GetX();
+					dmInv[9 * t + 3 * c + 1] = col.GetY();
+					dmInv[9 * t + 3 * c + 2] = col.GetZ();
+				}
+				vol[t] = tet.mVolume;
+				mu[t] = tet.mMu;
+				lam[t] = tet.mLambda;
+			}
+			Array<float> stress(9 * nt);
+			ParticleComputeBackend::KernelFEMStress(pos.data(), tetIdx.data(), dmInv.data(), vol.data(), mu.data(), lam.data(), nt, corotational, stress.data());
+			for (uint t = 0; t < nt; ++t)
+			{
+				Mat44 pref = body.ComputeStress(t);
+				for (int c = 0; c < 3; ++c)
+				{
+					Vec3 col = pref.GetColumn3(c);
+					float ref[3] = { col.GetX(), col.GetY(), col.GetZ() };
+					for (int r = 0; r < 3; ++r)
+					{
+						float got = stress[9 * t + 3 * c + r];
+						float tol = 1e-3f * (1.0f + std::fabs(ref[r]));
+						CHECK_APPROX_EQUAL(got, ref[r], tol);
+					}
+				}
+			}
+			// Assembly: compare against test-side Mat44 assembly from ComputeStress
+			Array<float> forces(3 * nv, 0.0f);
+			ParticleComputeBackend::KernelFEMAssemble(stress.data(), dmInv.data(), vol.data(), tetIdx.data(), nt, nv, forces.data());
+			Array<Vec3> refForces(nv, Vec3::sZero());
+			for (uint t = 0; t < nt; ++t)
+			{
+				const FEMBody::Tet &tet = body.GetTets()[t];
+				Mat44 P = body.ComputeStress(t);
+				Mat44 H = P.Multiply3x3(tet.mDmInv.Transposed3x3()) * tet.mVolume;
+				Vec3 f1 = -H.GetColumn3(0), f2 = -H.GetColumn3(1), f3 = -H.GetColumn3(2);
+				refForces[tet.mIndices[1]] += f1;
+				refForces[tet.mIndices[2]] += f2;
+				refForces[tet.mIndices[3]] += f3;
+				refForces[tet.mIndices[0]] -= (f1 + f2 + f3);
+			}
+			Vec3 totalF = Vec3::sZero();
+			for (uint i = 0; i < nv; ++i)
+			{
+				Vec3 got(forces[3 * i], forces[3 * i + 1], forces[3 * i + 2]);
+				totalF += got;
+				float tol = 1e-3f * (1.0f + refForces[i].Length());
+				CHECK_APPROX_EQUAL(got, refForces[i], tol);
+			}
+			CHECK_APPROX_EQUAL(totalF, Vec3::sZero(), 1e-2f); // translation invariance
+		}
+	}
+
+	TEST_CASE("TestKernelSDFParity")
+	{
+		Ref<SignedDistanceField> field = SignedDistanceField::sCreateSphere(1.0f, 0.05f, 0.5f);
+		CHECK(field != nullptr);
+		if (field == nullptr)
+			return;
+		const uint npts = 200;
+		Array<float> points(3 * npts);
+		uint seed = 999;
+		auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return float(seed >> 8) / float(1 << 24); };
+		for (uint i = 0; i < npts; ++i)
+		{
+			points[3 * i] = rnd() * 3.0f - 1.5f;
+			points[3 * i + 1] = rnd() * 3.0f - 1.5f;
+			points[3 * i + 2] = rnd() * 3.0f - 1.5f;
+		}
+		Array<float> dist(npts), grad(3 * npts);
+		Vec3 boundsMin = field->GetBounds().mMin;
+		float bmin[3] = { boundsMin.GetX(), boundsMin.GetY(), boundsMin.GetZ() };
+		ParticleComputeBackend::KernelSDFSample(field->GetValues().data(), field->GetDimension(0), field->GetDimension(1), field->GetDimension(2),
+			field->GetCellSize(), bmin, points.data(), npts, dist.data(), grad.data());
+		for (uint i = 0; i < npts; ++i)
+		{
+			Vec3 p(points[3 * i], points[3 * i + 1], points[3 * i + 2]);
+			CHECK_APPROX_EQUAL(dist[i], field->Sample(p), 1e-5f);
+			CHECK_APPROX_EQUAL(Vec3(grad[3 * i], grad[3 * i + 1], grad[3 * i + 2]), field->SampleGradient(p), 1e-4f);
+		}
+		// Push-out kernel vs SignedDistanceField::PushOut
+		Array<float> radii(npts, 0.1f);
+		Array<float> moved = points;
+		Array<uint8> hits(npts, 0);
+		ParticleComputeBackend::KernelParticleSDFPushOut(field->GetValues().data(), field->GetDimension(0), field->GetDimension(1), field->GetDimension(2),
+			field->GetCellSize(), bmin, radii.data(), moved.data(), npts, hits.data());
+		for (uint i = 0; i < npts; ++i)
+		{
+			Vec3 p(points[3 * i], points[3 * i + 1], points[3 * i + 2]);
+			Vec3 corrected, normal;
+			float depth = 0.0f;
+			bool hit = field->PushOut(p, 0.1f, corrected, normal, depth);
+			CHECK((hits[i] != 0) == hit);
+			if (hit)
+				CHECK_APPROX_EQUAL(Vec3(moved[3 * i], moved[3 * i + 1], moved[3 * i + 2]), corrected, 1e-4f);
+		}
 	}
 }
 
