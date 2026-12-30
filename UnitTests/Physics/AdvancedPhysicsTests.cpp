@@ -8,6 +8,18 @@
 #include <Jolt/Physics/SDF/SignedDistanceField.h>
 #include <Jolt/Physics/Articulation/ArticulatedSystem.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Physics/Collision/Shape/SDFShape.h>
+#include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/CollisionDispatch.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
+#include <Jolt/Physics/Collision/CollidePointResult.h>
+#include <Jolt/Physics/Collision/CollideSoftBodyVertexIterator.h>
+#include <Jolt/Physics/SoftBody/SoftBodyVertex.h>
+#include <Jolt/Core/StreamWrapper.h>
+#include <sstream>
 #include <cmath>
 
 static bool sAllFinite(Vec3Arg inV)
@@ -586,3 +598,130 @@ TEST_SUITE("ArticulationTests")
 		CHECK(std::isfinite(system.GetKineticEnergy()));
 	}
 }
+
+TEST_SUITE("SDFShapeTests")
+{
+	static RefConst<Shape> sMakeSDFSphereShape()
+	{
+		Ref<SignedDistanceField> sdf = SignedDistanceField::sCreateSphere(1.0f, 0.05f, 0.6f);
+		SDFShapeSettings settings(sdf);
+		Shape::ShapeResult result = settings.Create();
+		return result.Get();
+	}
+
+	TEST_CASE("TestSDFShapeSphereCollision")
+	{
+		RefConst<Shape> sdfShape = sMakeSDFSphereShape();
+		CHECK(sdfShape->GetSubType() == EShapeSubType::User1);
+		CHECK(sdfShape->GetType() == EShapeType::Mesh);
+		RefConst<Shape> sphere = new SphereShape(0.5f);
+		// Sphere centre at x=1.2 overlaps the unit SDF sphere by 0.3
+		ClosestHitCollisionCollector<CollideShapeCollector> collector;
+		CollideShapeSettings settings;
+		CollisionDispatch::sCollideShapeVsShape(sphere, sdfShape, Vec3::sOne(), Vec3::sOne(), Mat44::sTranslation(Vec3(1.2f, 0, 0)), Mat44::sIdentity(), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector);
+		CHECK(collector.HadHit());
+		if (collector.HadHit())
+		{
+			CHECK_APPROX_EQUAL(collector.mHit.mPenetrationDepth, 0.3f, 0.08f);
+			CHECK_APPROX_EQUAL(collector.mHit.mPenetrationAxis, Vec3(-1, 0, 0), 0.15f);
+			CHECK(collector.mHit.mContactPointOn2.GetX() > 0.8f);
+			CHECK(collector.mHit.mContactPointOn2.GetX() < 1.1f);
+		}
+		// Separated: no hit
+		ClosestHitCollisionCollector<CollideShapeCollector> collector2;
+		CollisionDispatch::sCollideShapeVsShape(sphere, sdfShape, Vec3::sOne(), Vec3::sOne(), Mat44::sTranslation(Vec3(3, 0, 0)), Mat44::sIdentity(), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector2);
+		CHECK(!collector2.HadHit());
+	}
+
+	TEST_CASE("TestSDFShapeRayAndPointQueries")
+	{
+		RefConst<Shape> sdfShape = sMakeSDFSphereShape();
+		RayCastResult hit;
+		hit.mFraction = FLT_MAX;
+		CHECK(sdfShape->CastRay(RayCast(Vec3(3, 0, 0), Vec3(-6, 0, 0)), SubShapeIDCreator(), hit));
+		CHECK_APPROX_EQUAL(hit.mFraction, 2.0f / 6.0f, 0.03f);
+		AllHitCollisionCollector<CollidePointCollector> pointCollector;
+		sdfShape->CollidePoint(Vec3::sZero(), SubShapeIDCreator(), pointCollector);
+		CHECK(pointCollector.mHits.size() == 1);
+		AllHitCollisionCollector<CollidePointCollector> pointCollector2;
+		sdfShape->CollidePoint(Vec3(3, 0, 0), SubShapeIDCreator(), pointCollector2);
+		CHECK(pointCollector2.mHits.empty());
+	}
+
+	TEST_CASE("TestSDFShapeCast")
+	{
+		RefConst<Shape> sdfShape = sMakeSDFSphereShape();
+		RefConst<Shape> sphere = new SphereShape(0.5f);
+		ShapeCast shapeCast(sphere, Vec3::sOne(), Mat44::sTranslation(Vec3(3, 0, 0)), Vec3(-6, 0, 0));
+		ShapeCastSettings castSettings;
+		ClosestHitCollisionCollector<CastShapeCollector> collector;
+		CollisionDispatch::sCastShapeVsShapeLocalSpace(shapeCast, castSettings, sdfShape, Vec3::sOne(), ShapeFilter(), Mat44::sIdentity(), SubShapeIDCreator(), SubShapeIDCreator(), collector);
+		CHECK(collector.HadHit());
+		if (collector.HadHit())
+			// Bounding-sphere (conservative diagonal) radius sqrt(3)*0.5: contact at centre x=1+0.866 -> fraction 0.189
+			CHECK_APPROX_EQUAL(collector.mHit.mFraction, 0.189f, 0.03f);
+	}
+
+	TEST_CASE("TestSDFShapeSoftBodyVertex")
+	{
+		RefConst<Shape> sdfShape = sMakeSDFSphereShape();
+		SoftBodyVertex verts[1];
+		verts[0].ResetCollision();
+		verts[0].mPosition = Vec3(0.5f, 0, 0); // inside unit sphere
+		verts[0].mInvMass = 1.0f;
+		sdfShape->CollideSoftBodyVertices(Mat44::sIdentity(), Vec3::sOne(), CollideSoftBodyVertexIterator(verts), 1, 0);
+		CHECK(verts[0].mCollidingShapeIndex == 0); // SetCollision does not set mHasContact (solver does)
+		CHECK(verts[0].mLargestPenetration > 0.3f); // ~0.5 deep
+	}
+
+	TEST_CASE("TestSDFShapeBinaryRoundTrip")
+	{
+		RefConst<Shape> sdfShape = sMakeSDFSphereShape();
+		std::stringstream data;
+		{
+			StreamOutWrapper streamOut(data);
+			sdfShape->SaveBinaryState(streamOut);
+		}
+		Ref<Shape> restored;
+		{
+			StreamInWrapper streamIn(data);
+			restored = Shape::sRestoreFromBinaryState(streamIn).Get();
+		}
+		CHECK(restored != nullptr);
+		if (restored)
+		{
+			CHECK(restored->GetSubType() == EShapeSubType::User1);
+			CHECK_APPROX_EQUAL(restored->GetVolume(), sdfShape->GetVolume(), 0.05f);
+			CHECK_APPROX_EQUAL(restored->GetVolume(), 4.18879f, 0.6f);
+			const SDFShape *restoredSDF = static_cast<const SDFShape *>(restored.GetPtr());
+			CHECK(restoredSDF->GetField() != nullptr);
+			if (restoredSDF->GetField())
+				CHECK_APPROX_EQUAL(restoredSDF->GetField()->Sample(Vec3(1.5f, 0, 0)), 0.5f, 0.06f);
+		}
+		// Invalid input: garbage must not crash and must fail restore of the field
+		std::stringstream garbage("not a valid sdf stream at all........");
+		SignedDistanceField field;
+		StreamInWrapper garbageIn(garbage);
+		CHECK(!field.RestoreBinaryState(garbageIn));
+		CHECK(!field.IsValid());
+	}
+
+	TEST_CASE("TestSDFFieldBinaryRoundTrip")
+	{
+		Ref<SignedDistanceField> sdf = SignedDistanceField::sCreateSphere(2.0f, 0.1f, 0.5f);
+		std::stringstream data;
+		{
+			StreamOutWrapper streamOut(data);
+			sdf->SaveBinaryState(streamOut);
+		}
+		SignedDistanceField restored;
+		{
+			StreamInWrapper streamIn(data);
+			CHECK(restored.RestoreBinaryState(streamIn));
+		}
+		CHECK(restored.IsValid());
+		CHECK_APPROX_EQUAL(restored.Sample(Vec3::sZero()), -2.0f, 0.12f);
+		CHECK_APPROX_EQUAL(restored.Sample(Vec3(3, 0, 0)), 1.0f, 0.12f);
+	}
+}
+

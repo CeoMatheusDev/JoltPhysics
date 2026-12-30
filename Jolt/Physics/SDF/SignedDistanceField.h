@@ -9,6 +9,8 @@
 #include <Jolt/Core/Array.h>
 #include <Jolt/Core/NonCopyable.h>
 #include <Jolt/Math/Float3.h>
+#include <Jolt/Core/StreamIn.h>
+#include <Jolt/Core/StreamOut.h>
 
 JPH_NAMESPACE_BEGIN
 
@@ -87,6 +89,19 @@ public:
 
 	/// Transform a world point into grid index space (for debugging / niche uses).
 	Vec3					WorldToGrid(Vec3Arg inPoint) const;
+
+	/// Exact node counts per axis (0 when empty).
+	uint32					GetDimension(uint inAxis) const { return inAxis < 3 ? mDims[inAxis] : 0; }
+
+	/// Install raw grid data (used by serialization / SDFShape). Returns false on
+	/// invalid input (non-positive cell size, dimension mismatch, empty values).
+	bool					SetRawData(const AABox &inBounds, float inCellSize, uint32 inDims[3], const float *inValues, uint64 inNumValues);
+
+	/// Write the grid to a binary stream (cell size, dims, bounds, values).
+	/// Used by SDFShape::SaveBinaryState and standalone round-trip tests.
+	void					SaveBinaryState(StreamOut &inStream) const;
+	/// Read a grid written by SaveBinaryState. Returns false on invalid/truncated data.
+	bool					RestoreBinaryState(StreamIn &inStream);
 
 private:
 	uint32					Index(uint inX, uint inY, uint inZ) const		{ return inX + mDims[0] * (inY + mDims[1] * inZ); }

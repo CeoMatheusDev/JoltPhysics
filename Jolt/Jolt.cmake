@@ -287,6 +287,8 @@ set(JOLT_PHYSICS_SRC_FILES
 	${JOLT_PHYSICS_ROOT}/Physics/Collision/Shape/RotatedTranslatedShape.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/Collision/Shape/RotatedTranslatedShape.h
 	${JOLT_PHYSICS_ROOT}/Physics/Collision/Shape/ScaledShape.cpp
+	${JOLT_PHYSICS_ROOT}/Physics/Collision/Shape/SDFShape.cpp
+	${JOLT_PHYSICS_ROOT}/Physics/Collision/Shape/SDFShape.h
 	${JOLT_PHYSICS_ROOT}/Physics/Collision/Shape/ScaledShape.h
 	${JOLT_PHYSICS_ROOT}/Physics/Collision/Shape/ScaleHelpers.h
 	${JOLT_PHYSICS_ROOT}/Physics/Collision/Shape/Shape.cpp

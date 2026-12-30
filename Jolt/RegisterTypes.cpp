@@ -28,6 +28,7 @@
 #include <Jolt/Physics/Collision/Shape/EmptyShape.h>
 #include <Jolt/Physics/Collision/PhysicsMaterialSimple.h>
 #include <Jolt/Physics/SoftBody/SoftBodyShape.h>
+#include <Jolt/Physics/Collision/Shape/SDFShape.h>
 
 JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, Skeleton)
 JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, SkeletalAnimation)
@@ -59,6 +60,7 @@ JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, GroupFilter)
 JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, GroupFilterTable)
 JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, BodyCreationSettings)
 JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, SoftBodyCreationSettings)
+JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, SDFShapeSettings)
 
 JPH_NAMESPACE_BEGIN
 
@@ -124,6 +126,7 @@ void RegisterTypesInternal(uint64 inVersionID)
 	ConvexHullShape::sRegister();
 	HeightFieldShape::sRegister();
 	SoftBodyShape::sRegister();
+	SDFShape::sRegister();
 
 	// Register these last because their collision functions are simple so we want to execute them first (register them in reverse order of collision complexity)
 	RotatedTranslatedShape::sRegister();
@@ -181,7 +184,8 @@ void RegisterTypesInternal(uint64 inVersionID)
 		JPH_RTTI(GroupFilter),
 		JPH_RTTI(GroupFilterTable),
 		JPH_RTTI(BodyCreationSettings),
-		JPH_RTTI(SoftBodyCreationSettings)
+		JPH_RTTI(SoftBodyCreationSettings),
+		JPH_RTTI(SDFShapeSettings)
 	};
 
 	// Register them all

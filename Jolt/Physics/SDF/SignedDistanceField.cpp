@@ -198,7 +198,18 @@ float SignedDistanceField::Sample(Vec3Arg inPoint) const
 	float c00 = c000 + tx * (c100 - c000), c10 = c010 + tx * (c110 - c010);
 	float c01 = c001 + tx * (c101 - c001), c11 = c011 + tx * (c111 - c011);
 	float c0 = c00 + ty * (c10 - c00), c1 = c01 + ty * (c11 - c01);
-	return c0 + tz * (c1 - c0);
+	float result = c0 + tz * (c1 - c0);
+	// Extend the field outside the grid bounds: distance grows by the amount
+	// the point lies outside the clamped position. This keeps the field
+	// (approximately) Lipschitz outside the grid so sphere marching from
+	// outside the bounds behaves correctly instead of seeing a constant
+	// edge value.
+	Vec3 clamped = Vec3::sMax(Vec3::sMin(inPoint, mBounds.mMax), mBounds.mMin);
+	Vec3 delta = inPoint - clamped;
+	float outsideDist = delta.Length();
+	if (outsideDist > 0.0f)
+		result += outsideDist;
+	return result;
 }
 
 Vec3 SignedDistanceField::SampleGradient(Vec3Arg inPoint) const
@@ -228,6 +239,69 @@ bool SignedDistanceField::PushOut(Vec3Arg inPoint, float inRadius, Vec3 &outCorr
 	outDepth = penetration;
 	outCorrected = inPoint + outNormal * penetration;
 	return true;
+}
+
+
+bool SignedDistanceField::SetRawData(const AABox &inBounds, float inCellSize, uint32 inDims[3], const float *inValues, uint64 inNumValues)
+{
+	Reset();
+	if (inCellSize <= 0.0f || !inValues || inDims[0] == 0 || inDims[1] == 0 || inDims[2] == 0)
+		return false;
+	uint64 total = uint64(inDims[0]) * inDims[1] * inDims[2];
+	if (total != inNumValues || total > 512ull * 1024 * 1024)
+		return false;
+	mBounds = inBounds;
+	mCellSize = inCellSize;
+	mDims[0] = inDims[0]; mDims[1] = inDims[1]; mDims[2] = inDims[2];
+	mValues.assign(inValues, inValues + size_t(total));
+	return true;
+}
+
+void SignedDistanceField::SaveBinaryState(StreamOut &inStream) const
+{
+	const uint32 cVersion = 1;
+	inStream.Write(cVersion);
+	inStream.Write(mCellSize);
+	inStream.Write(mDims[0]);
+	inStream.Write(mDims[1]);
+	inStream.Write(mDims[2]);
+	inStream.Write(mBounds.mMin);
+	inStream.Write(mBounds.mMax);
+	inStream.Write(mValues);
+}
+
+bool SignedDistanceField::RestoreBinaryState(StreamIn &inStream)
+{
+	Reset();
+	uint32 version = 0;
+	inStream.Read(version);
+	if (version != 1 || inStream.IsFailed() || inStream.IsEOF())
+		return false;
+	float cellSize = 0.0f;
+	uint32 dims[3] = { 0, 0, 0 };
+	Vec3 mn, mx;
+	Array<float> values;
+	inStream.Read(cellSize);
+	inStream.Read(dims[0]);
+	inStream.Read(dims[1]);
+	inStream.Read(dims[2]);
+	inStream.Read(mn);
+	inStream.Read(mx);
+	inStream.Read(values);
+	if (inStream.IsFailed() || inStream.IsEOF())
+	{
+		Reset();
+		return false;
+	}
+	// Validate dims against value count before installing (invalid-input handling).
+	uint64 total = uint64(dims[0]) * dims[1] * dims[2];
+	if (cellSize <= 0.0f || dims[0] == 0 || dims[1] == 0 || dims[2] == 0 || total != values.size() || total > 512ull * 1024 * 1024)
+	{
+		Reset();
+		return false;
+	}
+	AABox bounds(mn, mx);
+	return SetRawData(bounds, cellSize, dims, values.data(), values.size());
 }
 
 JPH_NAMESPACE_END
