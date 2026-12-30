@@ -207,8 +207,10 @@ static void sBenchFEM(JobSystem *inJobs)
 		printf("FEM box 10x10x10 corotational: %.3f ms/step\n", (c1 - c0) / numSteps);
 	}
 
-	// Self-collision variant (vertex thickness 0.05; contacts are rare in this scene,
-	// so this measures grid build + adjacency-filter overhead).
+	// Self-collision variant (vertex thickness 0.05; contacts are rare in this scene).
+	// Phase 4.3 displacement gate skips full probing passes while vertices move
+	// < thickness/16 since the last pass, so this now measures residual overhead
+	// (occasional triggered passes) rather than per-substep probing.
 	{
 		FEMBody::Settings scSettings = settings;
 		scSettings.mSelfCollisionThickness = 0.05f;

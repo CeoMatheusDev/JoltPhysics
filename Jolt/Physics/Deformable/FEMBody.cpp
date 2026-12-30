@@ -751,6 +751,7 @@ void FEMBody::ProjectVolumesXPBD(float inDt)
 
 void FEMBody::RebuildAdjacency()
 {
+	mSelfCheckedPositions.clear(); // topology changed: force a full pass
 	mAdjacentPairs.clear();
 	mAdjacentPairs.reserve(mTets.size() * 6);
 	for (const Tet &tet : mTets)
@@ -782,6 +783,32 @@ void FEMBody::ResolveSelfCollisions(float inDt)
 		return;
 	if (mAdjacencyDirty)
 		RebuildAdjacency();
+
+	// Phase 4.3 zero-contact optimisation: a pair can only newly reach
+	// penetration if an endpoint moved. If every vertex is still within
+	// slack = thickness/16 of its position at the last full pass, any
+	// pair's distance changed by < 2*slack = thickness/8, so missed
+	// penetration is bounded by thickness/8 and is corrected at the next
+	// triggered pass (sustained contact keeps vertices moving, so passes
+	// stay frequent exactly when contacts are active). This skips the
+	// 27-cell neighbourhood probing on the many substeps where a settled
+	// or rigidly-moving body has no new contacts.
+	const float slack = thickness * (1.0f / 16.0f);
+	bool needResolve = true;
+	if (mSelfCheckedPositions.size() == n && mSelfCheckedThickness == thickness)
+	{
+		const float slackSq = slack * slack;
+		needResolve = false;
+		for (uint i = 0; i < n; ++i)
+			if ((mPositions[i] - mSelfCheckedPositions[i]).LengthSq() > slackSq)
+			{
+				needResolve = true;
+				break;
+			}
+	}
+	if (!needResolve)
+		return;
+
 	if (mProjectionDelta.size() != n)
 		mProjectionDelta.resize(n, Vec3::sZero());
 	for (auto &d : mProjectionDelta)
@@ -835,6 +862,9 @@ void FEMBody::ResolveSelfCollisions(float inDt)
 		mVelocities[i] += d / inDt;
 	}
 	mLastSelfCollisionCount += pairCount;
+	mSelfCheckedPositions = mPositions;
+	mSelfCheckedThickness = thickness;
+	++mSelfCollisionResolutionCount;
 }
 
 void FEMBody::RecoverInvertedElements()

@@ -80,6 +80,72 @@ TEST_SUITE("ParticleTests")
 		CHECK(gridCount == brute);
 	}
 
+	TEST_CASE("TestSpatialHashNeighborCompleteness")
+	{
+		// Phase 4.3: ForEachNeighbor must return exactly the brute-force
+		// neighbour set (same membership, any order) for random clouds
+		// spanning negative coordinates and exact cell-boundary points,
+		// across several cell sizes and radii (radius <= cell size).
+		Array<float> xs, ys, zs;
+		uint32 rngState = 123456789u;
+		auto rnd = [&]() {
+			rngState = rngState * 1664525u + 1013904223u;
+			return float((rngState >> 8) & 0xFFFFFFu) / 16777216.0f; // [0,1)
+		};
+		const uint nRandom = 400;
+		for (uint i = 0; i < nRandom; ++i)
+		{
+			xs.push_back(2.0f * rnd() - 1.0f);
+			ys.push_back(2.0f * rnd() - 1.0f);
+			zs.push_back(2.0f * rnd() - 1.0f);
+		}
+		// Exact boundary points for cell sizes 0.25/0.5 (multiples thereof),
+		// plus pairs straddling a boundary.
+		const Vec3 boundaryPts[] = {
+			Vec3(0.0f, 0.0f, 0.0f), Vec3(0.25f, 0.0f, 0.0f), Vec3(-0.25f, 0.5f, -0.5f),
+			Vec3(0.5f, -0.75f, 0.25f), Vec3(-0.5f, -0.5f, -0.5f), Vec3(0.249f, 0.1f, 0.1f),
+			Vec3(0.251f, 0.1f, 0.1f), Vec3(-0.249f, -0.1f, 0.0f), Vec3(-0.251f, -0.1f, 0.0f),
+		};
+		for (const Vec3 &pt : boundaryPts)
+		{
+			xs.push_back(pt.GetX());
+			ys.push_back(pt.GetY());
+			zs.push_back(pt.GetZ());
+		}
+		const uint n = uint(xs.size());
+		struct Combo { float cellSize; float radius; };
+		const Combo combos[] = { { 0.25f, 0.25f }, { 0.25f, 0.125f }, { 0.5f, 0.5f }, { 0.5f, 0.3f } };
+		for (const Combo &combo : combos)
+		{
+			SpatialHashGrid grid;
+			grid.Build(xs, ys, zs, combo.cellSize);
+			const float r2 = combo.radius * combo.radius;
+			for (uint i = 0; i < n; ++i)
+			{
+				Vec3 pi(xs[i], ys[i], zs[i]);
+				Array<uint32> viaGrid;
+				grid.ForEachNeighbor(i, pi, combo.radius, [&](uint j, Vec3Arg, float) { viaGrid.push_back(j); });
+				std::sort(viaGrid.begin(), viaGrid.end());
+				uint32 seen = 0;
+				for (uint j = 0; j < n; ++j)
+				{
+					if (j == i)
+						continue;
+					Vec3 pj(xs[j], ys[j], zs[j]);
+					float d2 = (pi - pj).LengthSq();
+					if (d2 < r2 && d2 > 0.0f)
+					{
+						CHECK(seen < viaGrid.size());
+						if (seen < viaGrid.size())
+							CHECK(viaGrid[seen] == j);
+						++seen;
+					}
+				}
+				CHECK(seen == viaGrid.size());
+			}
+		}
+	}
+
 	TEST_CASE("TestPBDChainAndPlane")
 	{
 		ParticleSystem::Settings settings;
@@ -214,6 +280,48 @@ TEST_SUITE("ParticleTests")
 		Vec3 p1 = system.GetTotalMomentum();
 		CHECK_APPROX_EQUAL(p1.GetX(), p0.GetX(), 0.05f);
 		CHECK_APPROX_EQUAL(p1.GetY(), p0.GetY(), 0.05f);
+	}
+
+	TEST_CASE("TestSPHDispatchDeterminism")
+	{
+		// Phase 4.3: SPH parallelises over particles with per-particle
+		// outputs and a sequential grid build, so threaded execution must
+		// be bit-identical to sequential execution.
+		ParticleSystem::Settings settings;
+		settings.mMode = EParticleMode::SPH;
+		settings.mRestDensity = 1000.0f;
+		settings.mGasConstant = 100.0f;
+		settings.mViscosity = 0.05f;
+		settings.mSmoothingLength = 0.12f;
+		settings.mDamping = 1.0f;
+		auto setup = [](ParticleSystem &system) {
+			system.Reserve(128);
+			for (int z = 0; z < 4; ++z)
+				for (int y = 0; y < 4; ++y)
+					for (int x = 0; x < 6; ++x)
+						system.AddParticle(Vec3(0.06f * x, 0.12f + 0.06f * y, 0.06f * z), Vec3::sZero(), 0.216f, 0.03f);
+			ParticleSystem::PlaneCollider ground;
+			ground.mNormal = Vec3::sAxisY();
+			ground.mOffset = 0.0f;
+			ground.mFriction = 0.4f;
+			system.AddPlaneCollider(ground);
+		};
+		ParticleSystem seqSystem(settings), parSystem(settings);
+		setup(seqSystem);
+		setup(parSystem);
+		JobSystemThreadPool pool;
+		pool.Init(1024, 8, 4);
+		for (int step = 0; step < 120; ++step)
+			seqSystem.Step(1.0f / 240.0f);
+		for (int step = 0; step < 120; ++step)
+			parSystem.Step(1.0f / 240.0f, &pool);
+		float maxDiff = 0.0f;
+		for (uint i = 0; i < seqSystem.GetNumParticles(); ++i)
+		{
+			maxDiff = std::max(maxDiff, (seqSystem.GetPosition(i) - parSystem.GetPosition(i)).Length());
+			maxDiff = std::max(maxDiff, (seqSystem.GetVelocity(i) - parSystem.GetVelocity(i)).Length());
+		}
+		CHECK(maxDiff == 0.0f); // bitwise identical
 	}
 
 	TEST_CASE("TestDEMOverlapPushesApart")
@@ -954,6 +1062,46 @@ TEST_SUITE("FEMTests")
 		CHECK(!contactedOff);      // diagnostic stays zero when disabled
 		CHECK(minWith > 0.15f);    // never closer than ~thickness (minus per-substep approach)
 		CHECK(minWithout < 0.12f); // control: clusters pass through each other
+	}
+
+	TEST_CASE("TestFEMSelfCollisionSkipGate")
+	{
+		// Phase 4.3: with no contacts developing, full self-collision passes
+		// are skipped while vertices move < thickness/16 since the last
+		// pass. A settled body must therefore resolve far less often than
+		// once per substep, and must resume resolving once it moves again.
+		FEMBody::Settings settings;
+		settings.mSelfCollisionThickness = 0.05f;
+		settings.mNumSubsteps = 8;
+		settings.mGroundY = 0.0f;
+		FEMBody body(settings);
+		CHECK(body.CreateBoxGrid(Vec3(-0.3f, 0.1f, -0.3f), Vec3(0.3f, 0.7f, 0.3f), 4, 4, 4));
+
+		const int numSteps = 240;
+		for (int s = 0; s < numSteps; ++s)
+			body.Step(1.0f / 240.0f);
+		const uint64 totalSubsteps = uint64(numSteps) * settings.mNumSubsteps;
+		const uint64 resolutions = body.GetSelfCollisionResolutionCount();
+		CHECK(resolutions >= 1);
+		CHECK(resolutions < totalSubsteps / 4); // settled: most substeps skip probing
+		for (uint i = 0; i < body.GetNumVertices(); ++i)
+			CHECK(sAllFinite(body.GetVertexPosition(i)));
+		CHECK(body.GetCurrentVolume() > 0.05f);
+
+		// Kick: uniform expansion velocities move every vertex, so the
+		// displacement gate must re-trigger passes promptly.
+		Vec3 centroid = Vec3::sZero();
+		for (uint i = 0; i < body.GetNumVertices(); ++i)
+			centroid += body.GetVertexPosition(i);
+		centroid /= float(body.GetNumVertices());
+		for (uint i = 0; i < body.GetNumVertices(); ++i)
+			body.SetVertexVelocity(i, 2.0f * (body.GetVertexPosition(i) - centroid));
+		const uint64 before = body.GetSelfCollisionResolutionCount();
+		for (int s = 0; s < 30; ++s)
+			body.Step(1.0f / 240.0f);
+		CHECK(body.GetSelfCollisionResolutionCount() >= before + 3);
+		for (uint i = 0; i < body.GetNumVertices(); ++i)
+			CHECK(sAllFinite(body.GetVertexPosition(i)));
 	}
 }
 

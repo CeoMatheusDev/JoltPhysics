@@ -168,6 +168,11 @@ public:
 	uint				GetLastStepBodyContactCount() const { return mLastBodyContactCount; }
 	/// Number of self-collision corrections applied in the last Step() (0 when disabled).
 	uint				GetLastStepSelfCollisionCount() const { return mLastSelfCollisionCount; }
+	/// Total number of full self-collision resolution passes executed
+	/// (Phase 4.3 zero-contact optimisation diagnostic: passes are skipped
+	/// while every vertex has moved less than thickness/16 since the last
+	/// pass, bounding any missed penetration to < thickness/8).
+	uint64				GetSelfCollisionResolutionCount() const { return mSelfCollisionResolutionCount; }
 	/// Current total signed volume of the mesh (sum of tet volumes; diagnostic).
 	float				GetCurrentVolume() const;
 
@@ -245,6 +250,9 @@ private:
 	Array<uint64>			mAdjacentPairs;			///< Sorted (min<<32|max) vertex pairs sharing a tet
 	SpatialHashGrid			mSelfGrid;				///< Scratch grid for self-collision queries
 	Array<float>			mGridPosX, mGridPosY, mGridPosZ; ///< SoA scratch views for mSelfGrid
+	Array<Vec3>			mSelfCheckedPositions;	///< Positions at last full self-collision pass
+	float				mSelfCheckedThickness = 0.0f; ///< Thickness the checked positions belong to
+	uint64				mSelfCollisionResolutionCount = 0; ///< Full resolution passes executed
 	bool					mAdjacencyDirty = true;	///< Rebuild mAdjacentPairs at next Step
 };
 

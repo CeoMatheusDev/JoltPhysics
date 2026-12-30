@@ -66,6 +66,20 @@ public:
 				slot = (slot + 1) & mTableMask;
 			if (mTableRanges[slot].mCount == 0)
 				continue;
+			// Phase 4.3: skip cells whose AABB is entirely outside the
+			// search radius (exact geometric rejection: no occupant can
+			// satisfy d2 < r2). Saves iterating occupants of far cells in
+			// dense grids; empty cells already continue above.
+			{
+				const float cs = mCellSize;
+				const float minX = float(cx + dx) * cs, minY = float(cy + dy) * cs, minZ = float(cz + dz) * cs;
+				const float px = inPos.GetX(), py = inPos.GetY(), pz = inPos.GetZ();
+				const float ex = px < minX ? minX - px : (px > minX + cs ? px - (minX + cs) : 0.0f);
+				const float ey = py < minY ? minY - py : (py > minY + cs ? py - (minY + cs) : 0.0f);
+				const float ez = pz < minZ ? minZ - pz : (pz > minZ + cs ? pz - (minZ + cs) : 0.0f);
+				if (ex * ex + ey * ey + ez * ez >= r2)
+					continue;
+			}
 			const CellRange &range = mTableRanges[slot];
 			for (uint k = range.mStart; k < range.mStart + range.mCount; ++k)
 			{
