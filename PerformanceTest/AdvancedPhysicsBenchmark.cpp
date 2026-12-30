@@ -147,7 +147,7 @@ static void sBenchPBD()
 	printf("PBD cloth %dx%d: %.3f ms/step (constraints=%zu)\n", nx, nz, (t1 - t0) / numSteps, system.GetDistanceConstraints().size());
 }
 
-static void sBenchFEM()
+static void sBenchFEM(JobSystem *inJobs)
 {
 	FEMBody::Settings settings;
 	settings.mYoungsModulus = 2e4f;
@@ -161,6 +161,38 @@ static void sBenchFEM()
 		body.Step(1.0f / 240.0f);
 	double t1 = sNowMs();
 	printf("FEM box 10x10x10: %u verts, %u tets, %.3f ms/step\n", body.GetNumVertices(), body.GetNumTets(), (t1 - t0) / numSteps);
+
+	// Parallel element stress+assembly (per-chunk force buffers); sequential
+	// above is the reference. Differences are float-rounding level only.
+	// At 10x10x10 the per-substep work (~0.3 ms) is comparable to job-dispatch
+	// latency, so the parallel path engages only for larger assemblies
+	// (threshold in AssembleForces) or the costlier corotational stress.
+	if (inJobs != nullptr)
+	{
+		FEMBody seqBody(settings);
+		seqBody.CreateBoxGrid(Vec3(-1.2f, 0.1f, -1.2f), Vec3(1.2f, 2.5f, 1.2f), 16, 16, 16);
+		double s0 = sNowMs();
+		for (int s = 0; s < numSteps; ++s)
+			seqBody.Step(1.0f / 240.0f);
+		double s1 = sNowMs();
+		printf("FEM box 16x16x16 sequential: %.3f ms/step\n", (s1 - s0) / numSteps);
+		FEMBody parBody(settings);
+		parBody.CreateBoxGrid(Vec3(-1.2f, 0.1f, -1.2f), Vec3(1.2f, 2.5f, 1.2f), 16, 16, 16);
+		double p0 = sNowMs();
+		for (int s = 0; s < numSteps; ++s)
+			parBody.Step(1.0f / 240.0f, inJobs);
+		double p1 = sNowMs();
+		printf("FEM box 16x16x16 parallel(%u threads): %.3f ms/step\n", inJobs->GetMaxConcurrency(), (p1 - p0) / numSteps);
+		FEMBody::Settings parSettings = settings;
+		parSettings.mCorotational = true;
+		FEMBody parCoro(parSettings);
+		parCoro.CreateBoxGrid(Vec3(-0.75f, 0.1f, -0.75f), Vec3(0.75f, 1.6f, 0.75f), 10, 10, 10);
+		double q0 = sNowMs();
+		for (int s = 0; s < numSteps; ++s)
+			parCoro.Step(1.0f / 240.0f, inJobs);
+		double q1 = sNowMs();
+		printf("FEM corotational parallel(%u threads): %.3f ms/step\n", inJobs->GetMaxConcurrency(), (q1 - q0) / numSteps);
+	}
 
 	// Corotational variant of the same scene (polar decomposition per element).
 	{
@@ -290,7 +322,7 @@ int main()
 	pool.Init(1024, 8, 4); // (maxJobs, maxBarriers, threads)
 	sBenchSPH(&pool, "4 threads   ");
 	sBenchPBD();
-	sBenchFEM();
+	sBenchFEM(&pool);
 	sBenchSDF();
 	sBenchArticulation();
 	UnregisterTypes();

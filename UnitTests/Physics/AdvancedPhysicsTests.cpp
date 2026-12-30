@@ -863,6 +863,51 @@ TEST_SUITE("FEMTests")
 		CHECK(restored->GetNumTets() == body.GetNumTets());
 	}
 
+	TEST_CASE("TestFEMParallelAssembly")
+	{
+		// Phase 4.2: parallel element stress+assembly (per-chunk force
+		// buffers, fixed reduction order) must match sequential assembly to
+		// float-rounding tolerance, and be bit-deterministic across repeats
+		// with the same job pool. Corotational material is used so the
+		// work-estimate gate engages the parallel path at 6000 tets.
+		FEMBody::Settings settings;
+		settings.mCorotational = true;
+		FEMBody seqBody(settings), parBody1(settings), parBody2(settings);
+		seqBody.CreateBoxGrid(Vec3(-0.75f, 0.1f, -0.75f), Vec3(0.75f, 1.6f, 0.75f), 10, 10, 10);
+		parBody1.CreateBoxGrid(Vec3(-0.75f, 0.1f, -0.75f), Vec3(0.75f, 1.6f, 0.75f), 10, 10, 10);
+		parBody2.CreateBoxGrid(Vec3(-0.75f, 0.1f, -0.75f), Vec3(0.75f, 1.6f, 0.75f), 10, 10, 10);
+
+		JobSystemThreadPool pool;
+		pool.Init(1024, 4, 2);
+
+		const int numSteps = 24;
+		for (int s = 0; s < numSteps; ++s)
+			seqBody.Step(1.0f / 240.0f);
+		for (int s = 0; s < numSteps; ++s)
+			parBody1.Step(1.0f / 240.0f, &pool);
+		for (int s = 0; s < numSteps; ++s)
+			parBody2.Step(1.0f / 240.0f, &pool);
+
+		CHECK(seqBody.GetNumVertices() == parBody1.GetNumVertices());
+		float maxDiffSeqPar = 0.0f;
+		float maxDiffParPar = 0.0f;
+		for (uint i = 0; i < seqBody.GetNumVertices(); ++i)
+		{
+			Vec3 a = seqBody.GetVertexPosition(i);
+			Vec3 b = parBody1.GetVertexPosition(i);
+			Vec3 c = parBody2.GetVertexPosition(i);
+			CHECK(sAllFinite(b));
+			maxDiffSeqPar = std::max(maxDiffSeqPar, (a - b).Length());
+			maxDiffParPar = std::max(maxDiffParPar, (b - c).Length());
+		}
+		// Sequential vs parallel: summation order differs (per-chunk partial
+		// sums reduced in chunk order), so agreement is to rounding level,
+		// not bitwise. 24 steps at 1/240 in a non-chaotic settle.
+		CHECK(maxDiffSeqPar < 1e-4f);
+		// Same pool, same chunking, same reduction order: bit-deterministic.
+		CHECK(maxDiffParPar == 0.0f);
+	}
+
 	TEST_CASE("TestFEMSelfCollision")
 	{
 		auto trackMinDistance = [&](FEMBody &body) {

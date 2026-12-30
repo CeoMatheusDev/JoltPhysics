@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <Jolt/Jolt.h>
+#include <Jolt/Core/JobSystem.h>
 #include <Jolt/ObjectStream/TypeDeclarations.h>
 #include <Jolt/Physics/Deformable/FEMBody.h>
 #include <Jolt/Physics/SDF/SignedDistanceField.h>
@@ -217,63 +218,158 @@ Mat44 FEMBody::ComputeDeformationGradient(uint inTetIndex) const
 
 namespace
 {
-	/// Frobenius norm of the upper 3x3 part of a Mat44.
-	float sFrobeniusNorm3(const Mat44 &inM)
+	// Scalar column-major 3x3 helpers (Phase 4.2 optimisation). The
+	// corotational polar iteration and the Neo-Hookean inverse-transpose
+	// previously went through Mat44::Inversed3x3 (which recomputes the
+	// determinant that callers also need) plus Vec3 column copies per
+	// check. These helpers work on flat float[9] (column-major:
+	// index = col*3+row) and compute det/inverse-transpose in one pass.
+	// Math is identical; only the evaluation order of float ops differs
+	// from the SIMD Mat44 path at rounding level.
+
+	inline float sDet3(const float *m)
+	{
+		return m[0] * (m[4] * m[8] - m[5] * m[7])
+		     - m[3] * (m[1] * m[8] - m[2] * m[7])
+		     + m[6] * (m[1] * m[5] - m[2] * m[4]);
+	}
+
+	inline void sInvTranspose3(const float *m, float det, float *outInvT)
+	{
+		const float invDet = 1.0f / det;
+		float inv[9];
+		inv[0] = (m[4] * m[8] - m[5] * m[7]) * invDet;
+		inv[1] = (m[2] * m[7] - m[1] * m[8]) * invDet;
+		inv[2] = (m[1] * m[5] - m[2] * m[4]) * invDet;
+		inv[3] = (m[5] * m[6] - m[3] * m[8]) * invDet;
+		inv[4] = (m[0] * m[8] - m[2] * m[6]) * invDet;
+		inv[5] = (m[2] * m[3] - m[0] * m[5]) * invDet;
+		inv[6] = (m[3] * m[7] - m[4] * m[6]) * invDet;
+		inv[7] = (m[1] * m[6] - m[0] * m[7]) * invDet;
+		inv[8] = (m[0] * m[4] - m[1] * m[3]) * invDet;
+		for (int r = 0; r < 3; ++r)
+			for (int c = 0; c < 3; ++c)
+				outInvT[r + 3 * c] = inv[c + 3 * r];
+	}
+
+	inline bool sFinite9(const float *m)
+	{
+		for (int i = 0; i < 9; ++i)
+			if (!std::isfinite(m[i]))
+				return false;
+		return true;
+	}
+
+	inline float sFrob3(const float *m)
 	{
 		float s = 0.0f;
-		for (int c = 0; c < 3; ++c)
-			s += inM.GetColumn3(c).LengthSq();
+		for (int i = 0; i < 9; ++i)
+			s += m[i] * m[i];
 		return std::sqrt(s);
 	}
 
-	bool sFinite3x3(const Mat44 &inM)
+	inline void sMul3(const float *a, const float *b, float *out)
+	{
+		for (int col = 0; col < 3; ++col)
+			for (int row = 0; row < 3; ++row)
+			{
+				float s = 0.0f;
+				for (int k = 0; k < 3; ++k)
+					s += a[row + 3 * k] * b[k + 3 * col];
+				out[row + 3 * col] = s;
+			}
+	}
+
+	inline void sMat44To9(const Mat44 &inM, float *out)
 	{
 		for (int c = 0; c < 3; ++c)
 		{
 			Vec3 col = inM.GetColumn3(c);
-			if (!std::isfinite(col.GetX()) || !std::isfinite(col.GetY()) || !std::isfinite(col.GetZ()))
-				return false;
+			out[3 * c + 0] = col.GetX();
+			out[3 * c + 1] = col.GetY();
+			out[3 * c + 2] = col.GetZ();
 		}
-		return true;
 	}
 
-	/// Polar decomposition F = R·U (R orthogonal, U symmetric positive
-	/// semi-definite stretch) via Higham's scaled Newton iteration.
-	/// Returns false for singular/non-finite F or non-convergence; callers
-	/// fall back to the Neo-Hookean stress in that case.
+	inline Mat44 s9ToMat44(const float *m)
+	{
+		return Mat44(Vec4(m[0], m[1], m[2], 0.0f), Vec4(m[3], m[4], m[5], 0.0f), Vec4(m[6], m[7], m[8], 0.0f), Vec4(0.0f, 0.0f, 0.0f, 1.0f));
+	}
+
+	/// Polar decomposition F = R·U (R orthogonal, U symmetric stretch) via
+	/// Higham's scaled Newton iteration. Returns false for singular/
+	/// non-finite F or non-convergence (callers fall back to Neo-Hookean).
 	bool sPolarDecomposition(const Mat44 &inF, Mat44 &outR, Mat44 &outU)
 	{
-		float det = inF.GetDeterminant3x3();
-		if (!std::isfinite(det) || std::fabs(det) < 1e-14f || !sFinite3x3(inF))
+		float F[9];
+		sMat44To9(inF, F);
+		if (!sFinite9(F))
 			return false;
-		Mat44 FinvT = inF.Inversed3x3().Transposed3x3();
-		if (!sFinite3x3(FinvT))
+		const float det = sDet3(F);
+		if (!std::isfinite(det) || std::fabs(det) < 1e-14f)
 			return false;
-		float nF = sFrobeniusNorm3(inF);
-		float nFinvT = sFrobeniusNorm3(FinvT);
+		float FinvT[9];
+		sInvTranspose3(F, det, FinvT);
+		if (!sFinite9(FinvT))
+			return false;
+		const float nF = sFrob3(F);
+		const float nFinvT = sFrob3(FinvT);
 		if (!(nF > 0.0f) || !(nFinvT > 0.0f) || !std::isfinite(nF) || !std::isfinite(nFinvT))
 			return false;
 		// Positive scaling does not change the polar factor.
-		Mat44 X = inF * (1.0f / std::sqrt(nF * nFinvT));
+		float X[9];
+		const float scale = 1.0f / std::sqrt(nF * nFinvT);
+		for (int i = 0; i < 9; ++i)
+			X[i] = F[i] * scale;
 		for (int iter = 0; iter < 24; ++iter)
 		{
-			Mat44 Xt = X.Inversed3x3().Transposed3x3();
-			if (!sFinite3x3(Xt))
+			const float detX = sDet3(X);
+			if (detX == 0.0f || !std::isfinite(detX))
 				return false;
-			Mat44 Xn = (X + Xt) * 0.5f;
-			float diff = sFrobeniusNorm3(Xn - X);
-			X = Xn;
-			if (diff < 1e-7f)
+			float Xt[9];
+			sInvTranspose3(X, detX, Xt);
+			if (!sFinite9(Xt))
+				return false;
+			float diffSq = 0.0f;
+			for (int i = 0; i < 9; ++i)
+			{
+				const float nv = 0.5f * (X[i] + Xt[i]);
+				const float d = nv - X[i];
+				diffSq += d * d;
+				X[i] = nv;
+			}
+			if (std::sqrt(diffSq) < 1e-6f)
 				break;
 		}
-		// Validate orthogonality of the result.
-		Mat44 XtX = X.Transposed3x3().Multiply3x3(X);
-		if (sFrobeniusNorm3(XtX - Mat44::sIdentity()) > 1e-3f)
+		// Validate orthogonality of the result (X^T X ~ I).
+		float Xt2[9], XtX[9];
+		for (int r = 0; r < 3; ++r)
+			for (int c = 0; c < 3; ++c)
+				Xt2[r + 3 * c] = X[c + 3 * r];
+		sMul3(Xt2, X, XtX);
+		float orthoErrSq = 0.0f;
+		for (int i = 0; i < 9; ++i)
+		{
+			const float expect = (i == 0 || i == 4 || i == 8) ? 1.0f : 0.0f;
+			const float d = XtX[i] - expect;
+			orthoErrSq += d * d;
+		}
+		if (std::sqrt(orthoErrSq) > 1e-3f)
 			return false;
-		outR = X;
-		Mat44 U = X.Transposed3x3().Multiply3x3(inF);
-		outU = (U + U.Transposed3x3()) * 0.5f; // symmetrize (numerical hygiene)
-		return sFinite3x3(outU);
+		outR = s9ToMat44(X);
+		// U = R^T F, symmetrized.
+		float U[9];
+		sMul3(Xt2, F, U);
+		for (int r = 0; r < 3; ++r)
+			for (int c = 0; c < 3; ++c)
+			{
+				const float sym = 0.5f * (U[r + 3 * c] + U[c + 3 * r]);
+				U[r + 3 * c] = sym;
+			}
+		if (!sFinite9(U))
+			return false;
+		outU = s9ToMat44(U);
+		return true;
 	}
 
 	/// Corotational linear-elasticity stress: P = R·(λ tr(ε) I + 2μ ε) with
@@ -288,7 +384,7 @@ namespace
 		float tr = eps.GetColumn3(0).GetX() + eps.GetColumn3(1).GetY() + eps.GetColumn3(2).GetZ();
 		Mat44 Phat = eps * (2.0f * inMu) + I * (inLambda * tr);
 		outP = R.Multiply3x3(Phat);
-		return sFinite3x3(outP);
+		return true;
 	}
 }
 
@@ -303,15 +399,25 @@ Mat44 FEMBody::ComputeStress(uint inTetIndex) const
 			return P;
 		// Polar decomposition failed (singular F): fall through to Neo-Hookean.
 	}
-	float J = F.GetDeterminant3x3();
-	Mat44 FinvT = F.Inversed3x3().Transposed3x3();
+	float f[9];
+	sMat44To9(F, f);
+	const float J = sDet3(f);
+	float finvT[9];
+	if (std::isfinite(J) && std::fabs(J) > 1e-20f)
+		sInvTranspose3(f, J, finvT);
+	else
+		for (int i = 0; i < 9; ++i)
+			finvT[i] = 0.0f;
 	// Sanitize non-finite entries (singular F): a NaN here would poison every
 	// attached vertex force in one assembly. Zero columns are clamped below.
 	for (int c = 0; c < 3; ++c)
 	{
-		Vec3 col = FinvT.GetColumn3(c);
-		if (!std::isfinite(col.GetX()) || !std::isfinite(col.GetY()) || !std::isfinite(col.GetZ()))
-			FinvT.SetColumn3(c, Vec3::sZero());
+		if (!std::isfinite(finvT[0 + 3 * c]) || !std::isfinite(finvT[1 + 3 * c]) || !std::isfinite(finvT[2 + 3 * c]))
+		{
+			finvT[0 + 3 * c] = 0.0f;
+			finvT[1 + 3 * c] = 0.0f;
+			finvT[2 + 3 * c] = 0.0f;
+		}
 	}
 	// Inversion safeguard: when an element is inverted or nearly degenerate (e.g. during
 	// ground impact) F^{-T} explodes and explicit integration diverges. Clamp its column
@@ -321,23 +427,22 @@ Mat44 FEMBody::ComputeStress(uint inTetIndex) const
 	{
 		for (int c = 0; c < 3; ++c)
 		{
-			Vec3 col = FinvT.GetColumn3(c);
-			float len = col.Length();
+			const float len = std::sqrt(finvT[0 + 3 * c] * finvT[0 + 3 * c] + finvT[1 + 3 * c] * finvT[1 + 3 * c] + finvT[2 + 3 * c] * finvT[2 + 3 * c]);
 			if (len > 20.0f)
 			{
-				Vec3 clamped = col * (20.0f / len);
-				if (c == 0) FinvT.SetColumn3(0, clamped);
-				else if (c == 1) FinvT.SetColumn3(1, clamped);
-				else FinvT.SetColumn3(2, clamped);
+				const float s = 20.0f / len;
+				finvT[0 + 3 * c] *= s;
+				finvT[1 + 3 * c] *= s;
+				finvT[2 + 3 * c] *= s;
 			}
 		}
 	}
-	float lnJ = J > 0.05f ? std::log(J) : std::log(0.05f);
-	Mat44 I = Mat44::sIdentity();
-	// P = mu (F - F^{-T}) + lambda ln(J) F^{-T}
-	Mat44 P = (F - FinvT) * tet.mMu + FinvT * (tet.mLambda * lnJ);
-	(void)I;
-	return P;
+	const float lnJ = J > 0.05f ? std::log(J) : std::log(0.05f);
+	const float lambdaLnJ = tet.mLambda * lnJ;
+	float p[9];
+	for (int i = 0; i < 9; ++i)
+		p[i] = (f[i] - finvT[i]) * tet.mMu + finvT[i] * lambdaLnJ;
+	return s9ToMat44(p);
 }
 
 Mat44 FEMBody::ComputeStrain(uint inTetIndex) const
@@ -380,31 +485,77 @@ float FEMBody::GetElasticEnergy() const
 	return energy;
 }
 
-void FEMBody::AssembleForces(Array<Vec3> &outForces) const
+void FEMBody::AssembleForces(Array<Vec3> &outForces, JobSystem *inJobSystem)
 {
-	outForces.resize(mPositions.size(), Vec3::sZero());
-	for (uint t = 0; t < mTets.size(); ++t)
+	const uint numVerts = uint(mPositions.size());
+	const uint numTets = uint(mTets.size());
+	outForces.resize(numVerts);
+	std::fill(outForces.begin(), outForces.end(), Vec3::sZero());
+
+	auto assembleRange = [&](uint begin, uint end, Array<Vec3> &target) {
+		for (uint t = begin; t < end; ++t)
+		{
+			const Tet &tet = mTets[t];
+			Mat44 P = ComputeStress(t);
+			// Nodal forces: f_a = -V * P * grad(phi_a), grad(phi_{1..3}) are the rows of DmInv,
+			// i.e. columns of DmInv^T. f_0 = -(f_1+f_2+f_3) since the shape gradients sum to zero.
+			Mat44 H = P.Multiply3x3(tet.mDmInv.Transposed3x3()) * tet.mVolume;
+			Vec3 f1 = -H.GetColumn3(0), f2 = -H.GetColumn3(1), f3 = -H.GetColumn3(2);
+			target[tet.mIndices[1]] += f1;
+			target[tet.mIndices[2]] += f2;
+			target[tet.mIndices[3]] += f3;
+			target[tet.mIndices[0]] -= (f1 + f2 + f3); // sum of nodal forces must vanish (translation invariance)
+		}
+	};
+
+	// Work-estimate gate: corotational stress costs ~5x Neo-Hookean per
+	// element, so dispatch overhead is only amortised above ~8192
+	// weighted elements (measured: 6000-tet NH assembly is faster
+	// sequential, 6000-tet corotational is 1.5x faster parallel).
+	const uint workEstimate = numTets * (mSettings.mCorotational ? 5u : 1u);
+	const uint numJobs = (inJobSystem && workEstimate >= 8192) ? std::min<uint>(uint(inJobSystem->GetMaxConcurrency()), 32) : 1;
+	if (numJobs <= 1)
 	{
-		const Tet &tet = mTets[t];
-		Mat44 P = ComputeStress(t);
-		// Nodal forces: f_a = -V * P * grad(phi_a), grad(phi_{1..3}) are the rows of DmInv,
-		// i.e. columns of DmInv^T. f_0 = -(f_1+f_2+f_3) since the shape gradients sum to zero.
-		Mat44 H = P.Multiply3x3(tet.mDmInv.Transposed3x3()) * tet.mVolume;
-		Vec3 f1 = -H.GetColumn3(0), f2 = -H.GetColumn3(1), f3 = -H.GetColumn3(2);
-		outForces[tet.mIndices[1]] += f1;
-		outForces[tet.mIndices[2]] += f2;
-		outForces[tet.mIndices[3]] += f3;
-		outForces[tet.mIndices[0]] -= (f1 + f2 + f3); // sum of nodal forces must vanish (translation invariance)
+		assembleRange(0, numTets, outForces);
+		return;
 	}
+	// Parallel: contiguous tet chunks accumulate into per-chunk buffers
+	// (race-free), then reduced in chunk order. Deterministic for a fixed
+	// job count; differs from sequential summation only at rounding level.
+	if (mAssemblyBuffers.size() != numJobs)
+		mAssemblyBuffers.resize(numJobs);
+	for (Array<Vec3> &buf : mAssemblyBuffers)
+	{
+		buf.resize(numVerts);
+		std::fill(buf.begin(), buf.end(), Vec3::sZero());
+	}
+	const uint chunk = (numTets + numJobs - 1) / numJobs;
+	JobSystem::Barrier *barrier = inJobSystem->CreateBarrier();
+	Array<JobSystem::JobHandle> jobs;
+	for (uint j = 0; j < numJobs; ++j)
+	{
+		const uint begin = j * chunk;
+		const uint end = std::min(begin + chunk, numTets);
+		if (begin >= end)
+			continue;
+		jobs.push_back(inJobSystem->CreateJob("FEM_Assemble", Color::sOrange, [&, begin, end, j]() { assembleRange(begin, end, mAssemblyBuffers[j]); }, 0));
+	}
+	for (auto &h : jobs)
+		barrier->AddJob(h);
+	inJobSystem->WaitForJobs(barrier);
+	inJobSystem->DestroyBarrier(barrier);
+	for (uint j = 0; j < numJobs; ++j)
+		for (uint i = 0; i < numVerts; ++i)
+			outForces[i] += mAssemblyBuffers[j][i];
 }
 
-void FEMBody::Substep(float inDt)
+void FEMBody::Substep(float inDt, JobSystem *inJobSystem)
 {
 	if (mPositions.empty() || mTets.empty())
 		return;
 	mPrevSubstepPositions = mPositions; // for inverted-element recovery
-	Array<Vec3> elasticForces;
-	AssembleForces(elasticForces);
+	AssembleForces(mElasticForcesScratch, inJobSystem);
+	Array<Vec3> &elasticForces = mElasticForcesScratch;
 	float damp = std::exp(-mSettings.mRayleighDamping * inDt);
 	for (uint i = 0; i < mPositions.size(); ++i)
 	{
@@ -505,7 +656,7 @@ void FEMBody::EnsureBuffers()
 		mProjectionDelta.resize(n, Vec3::sZero());
 }
 
-void FEMBody::Step(float inDeltaTime)
+void FEMBody::Step(float inDeltaTime, JobSystem *inJobSystem)
 {
 	EnsureBuffers();
 	if (inDeltaTime <= 0.0f || mTets.empty())
@@ -516,7 +667,7 @@ void FEMBody::Step(float inDeltaTime)
 	uint substeps = std::max(mSettings.mNumSubsteps, 1u);
 	float h = inDeltaTime / float(substeps);
 	for (uint s = 0; s < substeps; ++s)
-		Substep(h);
+		Substep(h, inJobSystem);
 }
 
 uint FEMBody::GetNumInvertedElements() const

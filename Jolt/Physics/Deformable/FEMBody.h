@@ -171,8 +171,11 @@ public:
 	/// Current total signed volume of the mesh (sum of tet volumes; diagnostic).
 	float				GetCurrentVolume() const;
 
-	/// Advance by inDeltaTime using internal substeps.
-	void				Step(float inDeltaTime);
+	/// Advance by inDeltaTime using internal substeps. When inJobSystem is
+	/// given, element stress+assembly is parallelised over tet ranges with
+	/// per-chunk force buffers (deterministic for a fixed job count;
+	/// summation order differs from sequential at float-rounding level).
+	void				Step(float inDeltaTime, JobSystem *inJobSystem = nullptr);
 
 	/// Deformation gradient F for a tet (columns = deformed edges * DmInv).
 	Mat44				ComputeDeformationGradient(uint inTetIndex) const;
@@ -190,8 +193,8 @@ private:
 	/// forces are re-zeroed, pins resized to vertex count, prev-substep
 	/// positions derived from current positions. Cheap size checks.
 	void				EnsureBuffers();
-	void				AssembleForces(Array<Vec3> &outForces) const;
-	void				Substep(float inDt);
+	void				AssembleForces(Array<Vec3> &outForces, JobSystem *inJobSystem);
+	void				Substep(float inDt, JobSystem *inJobSystem);
 	void				CollideNodesWithBodies(float inDt);
 	void				RecoverInvertedElements();
 	/// One XPBD Gauss-Seidel pass over tet-volume constraints (see Settings).
@@ -236,6 +239,8 @@ private:
 	uint					mLastInvertedCount = 0;
 	uint					mLastBodyContactCount = 0;
 	uint					mLastSelfCollisionCount = 0;
+	Array<Array<Vec3>>		mAssemblyBuffers;			///< Per-chunk force buffers for parallel assembly
+	Array<Vec3>				mElasticForcesScratch;	///< Reused elastic-force buffer (explicitly zeroed per assembly)
 	Array<Vec3>				mProjectionDelta;			///< Scratch positional corrections (XPBD / self-collision)
 	Array<uint64>			mAdjacentPairs;			///< Sorted (min<<32|max) vertex pairs sharing a tet
 	SpatialHashGrid			mSelfGrid;				///< Scratch grid for self-collision queries
