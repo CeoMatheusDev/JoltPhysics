@@ -1485,3 +1485,276 @@ TEST_SUITE("AdvancedSerializationTests")
 		delete out;
 	}
 }
+
+TEST_SUITE("AdvancedRobustnessTests")
+{
+	TEST_CASE("TestParticleDegenerateInputs")
+	{
+		// Empty system: Step is a no-op in every mode, dt<=0 ignored.
+		for (EParticleMode mode : { EParticleMode::PBD, EParticleMode::SPH, EParticleMode::DEM })
+		{
+			ParticleSystem::Settings settings;
+			settings.mMode = mode;
+			ParticleSystem empty(settings);
+			empty.Step(1.0f / 60.0f, nullptr);
+			empty.Step(0.0f, nullptr);
+			empty.Step(-1.0f, nullptr);
+			CHECK(empty.GetNumParticles() == 0);
+		}
+
+		// Coincident particles (zero separation) in all modes: state stays finite.
+		for (EParticleMode mode : { EParticleMode::PBD, EParticleMode::SPH, EParticleMode::DEM })
+		{
+			ParticleSystem::Settings settings;
+			settings.mMode = mode;
+			settings.mDamping = 0.0f;
+			ParticleSystem system(settings);
+			for (int i = 0; i < 8; ++i)
+				system.AddParticle(Vec3(0, 1, 0), Vec3(0.1f * float(i), 0, 0), 1.0f, 0.05f);
+			system.AddDistanceConstraint(0, 1, 0.0f); // zero rest length
+			for (int i = 0; i < 30; ++i)
+				system.Step(1.0f / 60.0f, nullptr);
+			for (uint i = 0; i < system.GetNumParticles(); ++i)
+			{
+				CHECK(sAllFinite(system.GetPosition(i)));
+				CHECK(sAllFinite(system.GetVelocity(i)));
+			}
+		}
+
+		// Pinned particle (invMass = 0) mixed with free ones in SPH/DEM.
+		for (EParticleMode mode : { EParticleMode::SPH, EParticleMode::DEM })
+		{
+			ParticleSystem::Settings settings;
+			settings.mMode = mode;
+			ParticleSystem system(settings);
+			system.AddParticle(Vec3(0, 0, 0), Vec3(0, 0, 0), 0.0f, 0.05f); // pinned via zero mass path
+			system.SetInvMass(0, 0.0f);
+			for (int i = 1; i < 6; ++i)
+				system.AddParticle(Vec3(0.05f * float(i), 0, 0), Vec3(0, 0, 0), 1.0f, 0.05f);
+			for (int i = 0; i < 20; ++i)
+				system.Step(1.0f / 240.0f, nullptr);
+			for (uint i = 0; i < system.GetNumParticles(); ++i)
+				CHECK(sAllFinite(system.GetPosition(i)));
+			CHECK((system.GetPosition(0) - Vec3(0, 0, 0)).Length() < 1e-6f);
+		}
+
+		// Oversized dt: SPH/DEM substep internally; state must stay finite.
+		{
+			ParticleSystem::Settings settings;
+			settings.mMode = EParticleMode::SPH;
+			ParticleSystem system(settings);
+			for (int i = 0; i < 10; ++i)
+				system.AddParticle(Vec3(0.08f * float(i % 5), 0.08f * float(i / 5), 0), Vec3(0, 0, 0), 1.0f, 0.05f);
+			system.Step(0.05f, nullptr);
+			for (uint i = 0; i < system.GetNumParticles(); ++i)
+			{
+				CHECK(sAllFinite(system.GetPosition(i)));
+				CHECK(sAllFinite(system.GetVelocity(i)));
+			}
+		}
+
+		// RemoveParticle down to empty, then Step.
+		{
+			ParticleSystem system;
+			system.AddParticle(Vec3(0, 0, 0), Vec3(1, 0, 0), 1.0f);
+			system.RemoveParticle(0);
+			CHECK(system.GetNumParticles() == 0);
+			system.Step(1.0f / 60.0f, nullptr);
+			CHECK(system.GetNumParticles() == 0);
+		}
+	}
+
+	TEST_CASE("TestFEMDegenerateInputs")
+	{
+		// Empty body steps safely.
+		{
+			FEMBody body;
+			body.Step(1.0f / 60.0f);
+			CHECK(body.GetNumVertices() == 0);
+			CHECK(std::isfinite(body.GetKineticEnergy()));
+		}
+
+		// All-degenerate mesh (coplanar vertices): no tets accepted, Step no-op.
+		{
+			FEMBody body;
+			Array<Vec3> verts = { Vec3(0, 0, 0), Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(1, 1, 0) };
+			Array<uint32> tets = { 0, 1, 2, 3 };
+			CHECK(body.SetMesh(verts, tets) == 0);
+			body.Step(1.0f / 60.0f);
+			for (uint i = 0; i < body.GetNumVertices(); ++i)
+				CHECK(sAllFinite(body.GetVertexPosition(i)));
+		}
+
+		// Out-of-range tet indices are skipped, in-range tet still accepted.
+		{
+			FEMBody body;
+			Array<Vec3> verts = { Vec3(0, 0, 0), Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, 1) };
+			Array<uint32> tets = { 0, 1, 2, 99, 0, 1, 2, 3 };
+			CHECK(body.SetMesh(verts, tets) == 1);
+			body.Step(1.0f / 60.0f);
+			CHECK(std::isfinite(body.GetElasticEnergy()));
+		}
+
+		// Extreme stiffness + near-incompressible Poisson ratio: finite state.
+		{
+			FEMBody::Settings settings;
+			settings.mYoungsModulus = 1.0e9f;
+			settings.mPoissonRatio = 0.499f;
+			settings.mNumSubsteps = 16;
+			FEMBody body(settings);
+			CHECK(body.CreateBoxGrid(Vec3(0, 0, 0), Vec3(0.3f, 0.3f, 0.3f), 2, 2, 2));
+			for (int i = 0; i < 10; ++i)
+				body.Step(1.0f / 60.0f);
+			for (uint i = 0; i < body.GetNumVertices(); ++i)
+			{
+				CHECK(sAllFinite(body.GetVertexPosition(i)));
+				CHECK(sAllFinite(body.GetVertexVelocity(i)));
+			}
+			CHECK(std::isfinite(body.GetElasticEnergy()));
+		}
+
+		// Inverted (negative-volume) initial tet: recovery keeps state finite.
+		{
+			FEMBody body;
+			Array<Vec3> verts = { Vec3(0, 0, 0), Vec3(1, 0, 0), Vec3(0, 1, 0), Vec3(0, 0, -1) }; // flipped winding
+			Array<uint32> tets = { 0, 1, 2, 3 };
+			CHECK(body.SetMesh(verts, tets) == 1);
+			for (int i = 0; i < 10; ++i)
+				body.Step(1.0f / 120.0f);
+			for (uint i = 0; i < body.GetNumVertices(); ++i)
+				CHECK(sAllFinite(body.GetVertexPosition(i)));
+		}
+	}
+
+	TEST_CASE("TestSDFDegenerateQueries")
+	{
+		// Empty field: queries are safe.
+		{
+			SignedDistanceField sdf;
+			CHECK(!sdf.IsValid());
+			CHECK(std::isfinite(sdf.Sample(Vec3(1, 2, 3))));
+			Vec3 corrected, normal;
+			float depth = 0.0f;
+			CHECK(!sdf.PushOut(Vec3(0, 0, 0), 0.1f, corrected, normal, depth));
+		}
+
+		Ref<SignedDistanceField> sdf = SignedDistanceField::sCreateSphere(1.0f, 0.05f, 0.4f);
+		CHECK(sdf != nullptr);
+		if (sdf == nullptr)
+			return;
+
+		// Center: gradient degenerates; fallback normal must be finite and unit.
+		Vec3 g = sdf->SampleGradient(Vec3(0, 0, 0));
+		CHECK(sAllFinite(g));
+		CHECK_APPROX_EQUAL(g.Length(), 1.0f, 1e-4f);
+		Vec3 corrected, normal;
+		float depth = 0.0f;
+		CHECK(sdf->PushOut(Vec3(0, 0, 0), 0.05f, corrected, normal, depth));
+		CHECK(sAllFinite(corrected));
+		CHECK(sAllFinite(normal));
+
+		// Far outside: Lipschitz extension keeps growing (finite).
+		float dFar = sdf->Sample(Vec3(100.0f, 0, 0));
+		float dNear = sdf->Sample(Vec3(2.0f, 0, 0));
+		CHECK(std::isfinite(dFar));
+		CHECK(dFar > dNear);
+		CHECK(dFar > 90.0f);
+
+		// Empty triangle build fails cleanly.
+		{
+			SignedDistanceField mesh;
+			CHECK(!mesh.BuildFromTriangles(nullptr, 0, nullptr, 0, 0.1f, 0.1f));
+			CHECK(!mesh.IsValid());
+		}
+	}
+
+	TEST_CASE("TestArticulationDegenerateInputs")
+	{
+		// Empty system and base-only system step safely.
+		{
+			ArticulatedSystem empty;
+			empty.Step(1.0f / 480.0f);
+			empty.UpdateKinematics();
+			CHECK(empty.GetNumLinks() == 0);
+
+			ArticulatedSystem base_only;
+			base_only.AddLink(ArticulatedLink());
+			base_only.Step(1.0f / 480.0f);
+			CHECK(base_only.GetNumDOFs() == 0);
+			CHECK(std::isfinite(base_only.GetKineticEnergy()));
+		}
+
+		// Zero-mass / zero-inertia revolute link: both solvers must keep state
+		// finite (singular D / mass matrix degrade gracefully, no NaN).
+		for (EArticulationSolver solver : { EArticulationSolver::FeatherstoneABA, EArticulationSolver::JacobianMassMatrix })
+		{
+			ArticulatedSystem system;
+			system.SetSolver(solver);
+			system.AddLink(ArticulatedLink());
+			ArticulatedLink link;
+			link.mParent = 0;
+			link.mJointType = EArticulationJointType::Revolute;
+			link.mAxis = Vec3::sAxisZ();
+			link.mParentAnchor = Vec3(0.5f, 0, 0);
+			link.mMass = 0.0f;
+			link.mInertiaDiagonal = Vec3::sZero();
+			system.AddLink(link);
+			ArticulatedLink child;
+			child.mParent = 1;
+			child.mJointType = EArticulationJointType::Revolute;
+			child.mAxis = Vec3::sAxisY();
+			child.mParentAnchor = Vec3(0.4f, 0, 0);
+			system.AddLink(child);
+			system.SetPosition(0, 0.4f);
+			system.SetVelocity(1, 1.0f);
+			for (int i = 0; i < 120; ++i)
+				system.Step(1.0f / 480.0f);
+			for (uint i = 0; i < system.GetNumDOFs(); ++i)
+			{
+				CHECK(std::isfinite(system.GetPosition(i)));
+				CHECK(std::isfinite(system.GetVelocity(i)));
+			}
+			CHECK(std::isfinite(system.GetKineticEnergy()));
+		}
+
+		// Absurd motor stiffness: state remains finite (saturated force).
+		{
+			ArticulatedSystem system;
+			system.AddLink(ArticulatedLink());
+			ArticulatedLink link;
+			link.mParent = 0;
+			link.mJointType = EArticulationJointType::Revolute;
+			link.mAxis = Vec3::sAxisZ();
+			link.mParentAnchor = Vec3(0.5f, 0, 0);
+			system.AddLink(link);
+			ArticulationMotor motor;
+			motor.mEnabled = true;
+			motor.mTarget = 0.1f;
+			motor.mStiffness = 1.0e9f;
+			motor.mDamping = 0.0f;
+			motor.mMaxForce = 10.0f;
+			system.SetMotor(0, motor);
+			for (int i = 0; i < 120; ++i)
+				system.Step(1.0f / 480.0f);
+			CHECK(std::isfinite(system.GetPosition(0)));
+			CHECK(std::isfinite(system.GetVelocity(0)));
+		}
+
+		// Spherical limits apply to sub-axis 0 only: sub-axis 2 must not clamp.
+		{
+			ArticulatedSystem system;
+			system.AddLink(ArticulatedLink());
+			ArticulatedLink link;
+			link.mParent = 0;
+			link.mJointType = EArticulationJointType::Spherical;
+			link.mParentAnchor = Vec3(0.5f, 0, 0);
+			link.mHasLimits = true;
+			link.mMinAngle = -0.1f;
+			link.mMaxAngle = 0.1f;
+			system.AddLink(link);
+			system.SetPosition(2, 2.0f); // sub-axis 2 far beyond limits
+			system.Step(1.0f / 480.0f);
+			CHECK(system.GetPosition(2) > 0.1f); // not clamped
+		}
+	}
+}

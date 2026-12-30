@@ -633,14 +633,22 @@ void ArticulatedSystem::IntegrateAndClampLimits(const Array<float> &inQdd, float
 	// Semi-implicit integration + joint limits.
 	for (uint k = 0; k < n; ++k)
 	{
-		mQd[k] += inQdd[k] * inDeltaTime;
+		// Finiteness guard (both solvers): a singular/degenerate model can
+		// produce non-finite accelerations; zero them rather than poisoning
+		// the state. Caller errors (zero mass/inertia) degrade gracefully.
+		float qdd = std::isfinite(inQdd[k]) ? inQdd[k] : 0.0f;
+		mQd[k] += qdd * inDeltaTime;
 		mQ[k] += mQd[k] * inDeltaTime;
+		if (!std::isfinite(mQd[k]))
+			mQd[k] = 0.0f;
+		if (!std::isfinite(mQ[k]))
+			mQ[k] = 0.0f;
 		const DOFInfo &dof = mDOFs[k];
 		const ArticulatedLink &link = mLinks[dof.mLink];
 		if (link.mHasLimits)
 		{
 			float lo = link.mMinAngle, hi = link.mMaxAngle;
-			if (dof.mJointDOFIndex == 1 && dof.mJointDOFIndex > 0)
+			if (dof.mJointDOFIndex > 0)
 			{
 				// Spherical per-axis limits are not separately stored; first-axis limits apply to sub-axis 0 only.
 				lo = -FLT_MAX; hi = FLT_MAX;
@@ -1058,7 +1066,14 @@ void ArticulatedSystem::SolveAccelerationsABA(const Array<DynLink> &inDyn, const
 				Array<float> rhs(nd);
 				for (uint a = 0; a < nd; ++a)
 					rhs[a] = U[size_t(col) * nd + a]; // (U^T)[a][col] = U[col][a]
-				sSolveLinear(Dw, rhs, nd);
+				if (!sSolveLinear(Dw, rhs, nd))
+				{
+					// Singular D (e.g. massless link): no elimination
+					// correction for this column; rhs holds partially
+					// eliminated garbage after a failed solve, so zero it.
+					rhs.resize(nd);
+					std::fill(rhs.begin(), rhs.end(), 0.0f);
+				}
 				for (uint a = 0; a < nd; ++a)
 					X[a * 6 + size_t(col)] = rhs[a];
 			}
