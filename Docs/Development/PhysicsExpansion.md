@@ -211,6 +211,88 @@ through documented hooks (velocity fields, pin targets, SDF colliders).
   `ComputeSystem`, CUDA/HIP backends implementing the same interface, and
   CPU/GPU benchmark comparison. The CPU path remains the reference/fallback.
 
+## Optimisation, coupling & validation pass (mission Phase 4)
+
+Environment audit first: the development sandbox has 2 vCPUs (x86_64) and
+**no GPU device or shader/native compute toolchain** (no NVIDIA/AMD device,
+no `nvcc`/`hipcc`/`glslangValidator`/`glslc`/`vulkaninfo`, no Vulkan ICDs).
+Hardware GPU execution therefore remains **UNVERIFIED** throughout this pass;
+`IsGPUActive()` stays false for the CPU and emulated-device backends.
+
+- **4.1 Compute backend + kernels (TESTED, hardware UNVERIFIED).**
+  `ParticleComputeBackend` gained `EParticleComputeBackend::EmulatedDevice`:
+  an explicitly software device (`EmulatedDeviceBuffer` float-word staging
+  with Upload/Download, host-memory kernels, labelled "not GPU hardware"
+  everywhere). Flat-buffer kernels: `KernelSPHDensity`, `KernelSPHForce`,
+  `KernelPBDDistance` (sequential Gauss-Seidel XPBD), `KernelFEMStress`
+  (Neo-Hookean + corotational with polar decomposition, mirroring FEMBody
+  sanitizers), `KernelFEMAssemble`, `KernelSDFSample`,
+  `KernelParticleSDFPushOut`, plus a neighbour CSR builder that preserves
+  grid visit order. `ParticleSystem::SelectComputeBackend` runs SPH density/
+  force through the emulated device when selected (runtime choice, not
+  serialized; CPU path default and unchanged). Embedded GLSL 450 reference
+  sources for the density and SDF-sample kernels are provided as text only —
+  verified NOT compiled or executed. Parity is to float rounding (identical
+  summation order; ~1e-7 trajectory drift over 120 steps from cross-TU FMA
+  contraction), explicitly **not** claimed bitwise. CUDA/HIP/GPU selections
+  still fall back to CPU with reason strings.
+- **4.2 FEM performance.** Corotational polar decomposition + Neo-Hookean
+  stress rewritten on scalar 3x3 helpers (single-pass determinant +
+  inverse-transpose shared; `Mat44::Inversed3x3` recomputed the determinant
+  callers also need). Measured: scalar ≈ SIMD (NH 10^3 box ≈2.3–3.1 ms/step
+  either way — no regression, no invented speedup); a per-iteration-rescaled
+  Newton variant was implemented, measured 5x *slower* (wrong fixed point),
+  and reverted. Elastic-force buffer is now a reused member scratch
+  (explicitly zeroed; `Array::resize(size,value)` only fills new elements).
+  Element stress+assembly parallelises over tet ranges with per-chunk force
+  buffers (race-free, fixed reduction order) behind a work-estimate gate
+  (`tets * (corotational ? 5 : 1) >= 8192`, because at 6000 tets NH assembly
+  is faster sequential while corotational gains ~1.35–1.5x on 2 vCPUs).
+  Parallel results are deterministic for a fixed job count (bit-identical
+  across repeats) and match sequential to rounding level.
+- **4.3 Zero-contact self-collision + spatial hash.** FEM self-collision now
+  skips full probing passes while every vertex moved < thickness/16 since
+  the last pass (missed penetration bounded by thickness/8, corrected at the
+  next triggered pass; sustained contact keeps passes frequent). Overhead
+  on the benchmark scene fell from ~4.0 to ~0.3–0.6 ms/step (6.5 → ~3.4
+  ms/step total vs ~2.4–3.1 NH). `SpatialHashGrid::ForEachNeighbor` gained
+  an exact cell-AABB rejection (cells entirely outside the search radius
+  are skipped without iterating occupants): neighbour sweep −12% with
+  **identical visit counts** (83,804,800) and trajectories. New validation:
+  neighbour-set completeness vs brute force (random clouds incl. negative
+  coordinates and exact cell-boundary points, 4 cell-size/radius combos,
+  ~24k assertions), SPH sequential-vs-threaded **bitwise** determinism,
+  self-collision skip-gate accounting + re-trigger on motion.
+- **4.4 Articulation<->FEM coupling.** `ArticulatedFEMCoupler`
+  (`Jolt/Physics/Articulation/ArticulatedFEMCoupler.{h,cpp}`): link collision
+  spheres vs FEM vertices, sequential impulses (accumulated normal clamping,
+  Baumgarte bias capped at 3 m/s, restitution above 1 m/s approach,
+  Coulomb friction, graze guard — same constants as the link-vs-body solver).
+  Two-way mode transfers momentum both ways (articulation via
+  `M^-1 J^T lambda`); one-way `ArticulationDrivesFEM` leaves generalized
+  velocities bit-identical (kinematic pusher). Backed by new public
+  `ArticulatedSystem` helpers `GetLinkPointVelocity`,
+  `GetLinkPointInverseMass`, `ApplyLinkImpulse` (cached dense mass-matrix
+  LU keyed by generalized positions; the DOF world-FK was extracted from
+  `ComputeMassMatrix` into `ComputeDOFWorldFK` as the single source of
+  truth). Pinned/inverse-mass-0 FEM vertices are skipped; fixed-base link
+  spheres act as static obstacles. Also fixed here (found by the new
+  FEM<->SDF test): FEM ground/SDF projection now re-applies after XPBD
+  volume projection, after self-collision, and after inversion recovery —
+  previously XPBD/recovery could leave vertices inside the SDF/ground at
+  end of substep for spawn-overlapping meshes.
+- **4.5 Long-duration / stress / robustness.** 10 s SPH settle (bounded KE,
+  density in range, damped to rest), 5 s FEM drop-and-settle (volume ratio
+  0.99–1.00, zero inversions at rest, bulk speed ~0 with residual contact
+  jitter), 10 s 12-link articulation chain (energy drift 0.008 J measured),
+  plus empty-system stepping, zero-volume tet rejection, FEM 300 m/s launch
+  clamping, single-particle ballistics, absurd pendulum kicks — all finite.
+  Diagnosis recorded in the chain test: a violent wrapped-chain initial
+  condition shows ~40% apparent energy loss in *both* articulation solvers
+  identically (truncation error of the shared semi-implicit integrator under
+  extreme motion), while a gentle IC conserves to 0.002% — not a solver bug.
+- **4.6 Closeout.** Benchmark refreshed (below) and this section.
+
 ## Performance / benchmarks
 
 `PerformanceTest/AdvancedPhysicsBenchmark.cpp` (CMake target
@@ -225,18 +307,22 @@ cmake --build build --target AdvancedPhysicsBenchmark && ./build/AdvancedPhysics
 
 | Scenario | Result |
 |---|---|
-| SPH 8000 particles, sequential | 144.8 ms/step (30 steps @ 1/240 s, incl. 4 substeps; was 169.7 before the grid optimisation below) |
-| SPH 8000 particles, 4-thread JobSystem | 88.6 ms/step (≈1.6× on 2 vCPUs) |
-| Spatial hash grid (8000 particles): build / neighbour sweep | 0.242 ms/build (1000 cells) / 7.05 ms/sweep (≈26 neighbours/particle) |
-| PBD cloth 32×32 (3906 constraints, 10 iters) | 0.71 ms/step |
-| FEM box 10×10×10 (1331 verts, 6000 tets) | 2.44 ms/step |
-| FEM box corotational / +self-collision(0.05) | 11.6 / 6.5 ms/step |
-| SDF sphere build (cell 0.04) | 7.9 ms, 7.1 MB grid |
-| SDF sample+gradient | 351 ns/query (200k queries) |
-| SDF narrow-band (0.2): memory / sample+gradient | 2.7 MB (38% of dense) / 450 ns/query |
-| Articulation 30-link chain: dense Jacobian / Featherstone ABA | 0.287 / 0.050 ms/step |
-| Articulation 100-link chain: dense / ABA | 45.3 / 0.140 ms/step |
-| Articulation 200-link chain: dense / ABA | 797 / 0.278 ms/step (O(n³) vs O(n) scaling confirmed) |
+| SPH 8000 particles, sequential | ≈145–161 ms/step across runs (30 steps @ 1/240 s incl. 4 substeps; shared-VM variance ±20%) |
+| SPH 8000 particles, emulated-device backend | ≈127–135 ms/step (**host buffers, not GPU**; KE/avgRho identical to CPU) |
+| SPH 8000 particles, 4-thread JobSystem | ≈89–99 ms/step (≈1.6x on 2 vCPUs) |
+| Spatial hash grid (8000 particles): build / neighbour sweep | 0.24–0.33 ms/build (1000 cells) / 6.7–7.7 ms/sweep (83,804,800 visits — unchanged by the cell-AABB skip) |
+| PBD cloth 32×32 (3906 constraints, 10 iters) | 0.71–0.79 ms/step |
+| FEM box 10×10×10 NH (1331 verts, 6000 tets) | ≈2.3–3.1 ms/step |
+| FEM box 16×16×16 (24576 tets): sequential / parallel assembly | 11.5 / 10.0 ms/step (same run) |
+| FEM box corotational 10³: sequential / parallel | 11.1 / 8.2 ms/step (same run, ≈1.35x on 2 vCPUs) |
+| FEM box self-collision(0.05), 0 corrections | ≈3.2–3.6 ms/step (displacement gate; overhead ~0.3–0.6 vs NH, was ~4.0 pre-gate) |
+| SDF sphere build (cell 0.04) | 7.5 ms, 7,086,244 B grid |
+| SDF sample+gradient | ≈307 ns/query (200k queries) |
+| SDF narrow-band (0.2): memory / sample+gradient | 2,723,840 B (38.4% of dense, 672,768 stored nodes) / ≈487 ns/query |
+| Articulation 30-link chain: dense Jacobian / Featherstone ABA | 0.31 / 0.066 ms/step |
+| Articulation 100-link chain: dense / ABA | 46.0 / 0.141 ms/step |
+| Articulation 200-link chain: dense / ABA | 810 / 0.296 ms/step (O(n³) vs O(n) scaling confirmed) |
+| Articulation<->FEM coupled step (pendulum + 125-vert block) | 0.178 ms/step (113 of 240 steps in contact) |
 
 Performance notes / known costs: profiling (isolated grid micro-benchmark)
 showed pure neighbour sweeps account for ~56% of SPH step cost, but mostly
@@ -248,7 +334,14 @@ sequential (−14%) — with bitwise-identical neighbour sets and trajectories
 (same visit counts and KE in the benchmark; all physics tests unchanged).
 Further gains would need cell-major particle permutation (breaks index
 stability), deferred. PBD/FEM/articulation costs above are single-threaded
-reference numbers.
+reference numbers. Phase 4 additions: the
+cell-AABB skip cuts the neighbour sweep a further ~12% at identical visit
+counts; FEM parallel assembly is work-gated (small NH assemblies stay
+sequential — measured faster); the self-collision displacement gate removes
+most zero-contact probing overhead. Ratios quoted from same-run pairs are
+the reliable signal on this shared VM (absolute times vary ±20% run to run);
+the benchmark prints `hardware_concurrency()` and every row's physics
+invariants (KE, avgRho, visit counts) so regressions are visible.
 
 ## Verification
 
@@ -272,8 +365,21 @@ reference numbers.
   preservation; gravity sag), hybrid XPBD volume projection (single-tet
   expansion held at V0), FEM self-collision (approaching clusters never
   interpenetrate; control passes through), settings serialization.
-- Full suite (Debug and Release): **852 test cases, all passing**
-  (Debug 1,047,741 / Release 1,050,166 assertions), no regressions in
+- Phase 4 (optimisation/coupling/validation): emulated-device kernels with
+  CPU parity (density vs O(n²) reference, full-trajectory tolerance,
+  PBD/FEM/SDF kernel-vs-system agreement, backend selection honesty —
+  `IsGPUActive()` false for CPU and emulated device); FEM scalar-stress +
+  parallel-assembly parity and repeat determinism; spatial-hash
+  neighbour completeness vs brute force (~24k assertions incl. boundary and
+  negative-coordinate points); SPH threaded bitwise determinism;
+  self-collision skip-gate accounting; ArticulationFEMCouplingTests (5:
+  two-way momentum transfer vs controls, one-way bitwise-invariant
+  articulation, resting contact without tunnelling vs pass-through control,
+  pinned-vertex exclusion, FEM<->SDF spawn-overlap push-out);
+  AdvancedStressTests (4: 10 s SPH, 5 s FEM, 10 s articulation chain,
+  empty/degenerate/extreme-parameter robustness).
+- Full suite (Debug and Release): **871 test cases, all passing**
+  (Debug 1,087,997 / Release 1,094,733 assertions), no regressions in
   pre-existing tests.
 - Phase 2.5: `ParticleSystem`, `FEMBody`, `SignedDistanceField` and
   `ArticulatedSystem` are `SerializableObject` + `RefTarget` types with RTTI
@@ -295,6 +401,7 @@ Created: `Jolt/Physics/Particles/ParticleSystem.{h,cpp}`,
 `Jolt/Physics/SDF/SignedDistanceField.{h,cpp}`,
 `Jolt/Physics/Collision/Shape/SDFShape.{h,cpp}`,
 `Jolt/Physics/Articulation/ArticulatedSystem.{h,cpp}`,
+`Jolt/Physics/Articulation/ArticulatedFEMCoupler.{h,cpp}`,
 `UnitTests/Physics/AdvancedPhysicsTests.cpp`,
 `PerformanceTest/AdvancedPhysicsBenchmark.cpp`, this document.
 Modified: `Jolt/Jolt.cmake` (source list), `UnitTests/UnitTests.cmake`,
@@ -303,16 +410,23 @@ Modified: `Jolt/Jolt.cmake` (source list), `UnitTests/UnitTests.cmake`,
 
 ## Remaining work (prioritised)
 
-1. GPU particle kernels via existing `ComputeSystem` (+ CUDA/HIP backends) with
-   CPU/GPU parity tests and benchmarks (interface ready; only when GPU hardware
-   is available to measure).
-2. Numerical-robustness expansion: degenerate/extreme-input fuzz-style tests
-   (zero/negative masses and radii, singular Jacobians, huge steps) across the
-   new systems.
-3. Profiling-driven optimisation (SPH cell-lookup layout was done in Phase 2.6;
-   corotational polar iteration and FEM self-collision probing are the next
-   measured candidates) — measured before/after, no speculative rewrites.
-4. FEM warm-started polar decomposition (reuse previous substep's R per tet)
-   to cut the corotational ~4.7× overhead.
-5. Hierarchical/octree SDF storage for very large worlds (narrow-band block
+1. **GPU hardware execution** via existing `ComputeSystem` (Vulkan/DX12/Metal)
+   and/or CUDA/HIP backends, with CPU/GPU parity tests and benchmarks. The
+   emulated-device kernels (Phase 4.1) define the flat-buffer algorithms and
+   parity tolerances; embedded GLSL references still need compilation against
+   a real device/toolchain. Only when GPU hardware is available to measure —
+   no GPU support is claimed today.
+2. FEM warm-started polar decomposition (reuse previous substep's R per tet)
+   to cut the corotational ~4.5x overhead further; parallel assembly plus
+   scalar single-pass det/inverse already landed (Phase 4.2).
+3. SPH cell-major particle permutation for cache locality (known to break
+   index stability; needs an index-remapping layer at the API boundary).
+4. Hierarchical/octree SDF storage for very large worlds (narrow-band block
    storage shipped in Phase 3.2 covers the common case).
+5. Model-fidelity items: DEM tangential response is a viscous surrogate
+   (no true static-friction stick state); articulation spherical-joint
+   external-force mapping is approximate; SDF triangle-handler per-triangle
+   materials are approximated on Mesh partners.
+6. Broader property/fuzz testing (randomized mesh/parameter sweeps); the
+   Phase 4.5 stress tests cover empty/degenerate/extreme cases but not
+   randomized sweeps.

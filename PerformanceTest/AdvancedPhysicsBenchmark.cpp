@@ -21,6 +21,7 @@
 #include <Jolt/Physics/Articulation/ArticulatedFEMCoupler.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <cstdio>
+#include <thread>
 #include <chrono>
 #include <cmath>
 
@@ -365,6 +366,7 @@ int main()
 	Factory::sInstance = new Factory();
 	RegisterTypes();
 	printf("Advanced physics benchmark (see Docs/Development/PhysicsExpansion.md)\n");
+	printf("Environment: std::thread::hardware_concurrency() = %u (GPU: none used by this benchmark; see emulated-device rows and Docs)\n", std::thread::hardware_concurrency());
 	sBenchGridLookup();
 	sBenchSPH(nullptr, "sequential");
 	JobSystemThreadPool pool;
