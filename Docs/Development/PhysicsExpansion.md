@@ -18,8 +18,8 @@ when code exists and tests pass (see *Verification* below).
 | Compute abstraction (`ComputeSystem/Buffer/Queue/Shader`, CPU/VK/DX12/MTL/WGPU backends) | Exists in `Jolt/Compute`; no CUDA/HIP; particle workloads not dispatched to GPU | ALREADY IMPLEMENTED (abstraction) / IN PROGRESS (particle kernels) |
 | Standalone particle system (PBD/SPH/DEM) | Missing | **IMPLEMENTED + TESTED** (this cycle) |
 | FEM tetrahedral deformable bodies | Missing (SoftBody covers XPBD cloth/volumes only) | **IMPLEMENTED + TESTED** |
-| Signed distance fields | Missing (only analytic helpers) | **IMPLEMENTED + TESTED** (dense grid; Shape integration remaining) |
-| Reduced-coordinate articulations | Missing (constraint joint chains only, no ABA/CRBA) | **IMPLEMENTED + TESTED** (Jacobian formulation) |
+| Signed distance fields | Missing (only analytic helpers) | **IMPLEMENTED + TESTED** (dense grid + native `SDFShape`) |
+| Reduced-coordinate articulations | Missing (constraint joint chains only, no ABA/CRBA) | **IMPLEMENTED + TESTED** (Jacobian dense solver + Featherstone ABA) |
 | Cloth | Via SoftBody; standalone PBD now also available | ALREADY IMPLEMENTED + extended |
 
 Existing systems (SoftBody/Hair/Vehicle) were **not modified**: the audit found
@@ -56,6 +56,14 @@ through documented hooks (velocity fields, pin targets, SDF colliders).
 - **Parallelism**: density/force/XSPH/DEM loops are range-partitioned over a
   `JobSystem` barrier when one is supplied (results identical to sequential;
   verified to 1e-4 in tests).
+- **Two-way rigid-body coupling** (`ParticleBodyCoupler`, Phase 2.2): sequential-
+  impulse exchange with `PhysicsSystem` bodies — particles query bodies via the
+  narrow phase (unit sphere scaled by particle radius; penetration axis normalised —
+  load-bearing detail), impulses (effective mass incl. rotation, body-max restitution,
+  sqrt-combined friction, Baumgarte bias) are applied to both sides. Detection is
+  chunked at 256 particles and merged in order, so results are thread-count
+  independent (verified bitwise). Static/kinematic bodies contribute velocity only.
+  Momentum conservation and restitution/friction behaviour are covered by tests.
 
 ## Phase 3 — FEM (`Jolt/Physics/Deformable/FEMBody`)
 
@@ -75,6 +83,15 @@ through documented hooks (velocity fields, pin targets, SDF colliders).
   column-norm clamp + `ln J` clamp when `J < 0.05` (inverted/degenerate elements,
   e.g. at impact), and a 100 m/s velocity clamp. These do not trigger in
   well-posed simulation (`J ≈ 1`).
+- **Rigid-body coupling** (Phase 2.3): per-substep vertex-sphere queries against
+  `PhysicsSystem` bodies; effective-mass impulses applied both ways (sensors ignored),
+  positional projection weighted by inverse masses; friction/restitution either
+  FEM-local or combined with the body's material (`mUseBodyMaterial`); optional
+  filters. Pinned vertices transfer their prescribed velocity `(target − pos)/dt`
+  to contacted bodies.
+- **Inversion recovery** (Phase 2.3): after each substep, vertices of elements with
+  `det(F) < 0` are restored to their previous-substep positions with damped
+  velocities, so a single bad impact cannot poison the mesh (opt-out via settings).
 - Independence from SoftBody is deliberate (hyperelastic FEM vs XPBD constraints);
   interoperability is via pin targets, external forces, and shared SDF colliders.
 
@@ -92,8 +109,20 @@ through documented hooks (velocity fields, pin targets, SDF colliders).
 - **Queries**: `Sample` (trilinear), `SampleGradient` (central differences,
   normalised), `PushOut` (penetration correction + normal + depth) used by both
   particle and FEM collision.
-- **Remaining work (not claimed)**: a full `Shape` subclass (broadphase/narrowphase
-  integration) and narrow-band/sparse storage for very large worlds.
+- **Native shape integration** (`SDFShape`, Phase 2.1): `Jolt/Physics/Collision/Shape/SDFShape`
+  is a full `Shape` (type `Mesh`, subtype `User1`, positive scales only) with
+  serializable `SDFShapeSettings` (RTTI-registered), local COM-relative frame, and
+  volume/inertia from grid occupancy. Convex↔SDF contact uses support-point iteration
+  along −∇SDF (penetration = −min sample, axis = −normalised gradient); ray/shape casts
+  march the field minus the caster's bounding radius (exact for sphere casters).
+  Non-convex↔SDF and SDF↔SDF fall back to bounding-sphere approximation (documented).
+  Sampling outside the grid is Lipschitz-extended (distance grows beyond the border
+  node), which the marching casts rely on. `CollideSoftBodyVertices` and
+  `GetSubmergedVolume` (strided, ≤ ~250k samples) are provided for SoftBody/buoyancy
+  style use. The field also has versioned binary state (`Save/RestoreBinaryState`,
+  fails closed on mismatch).
+- **Remaining work (not claimed)**: exact non-convex↔SDF dispatch and narrow-band/
+  sparse storage for very large worlds.
 
 ## Phase 5 — Articulations (`Jolt/Physics/Articulation/ArticulatedSystem`)
 
@@ -101,11 +130,25 @@ through documented hooks (velocity fields, pin targets, SDF colliders).
   bodies defined by mass, principal inertia diagonal, COM/anchor frames.
 - **Solver**: reduced-coordinate dynamics `M(q)q̈ + h(q,q̇) = τ`. `M` and `h` are
   assembled from body Jacobians with recursive bias-acceleration propagation —
-  algebraically the CRBA mass matrix and RNEA bias term, computed via Jacobians
-  (chosen over Featherstone ABA for verifiability at small/medium tree sizes; the
-  dense Gaussian-elimination solve is O(n³), documented limitation for very large
-  trees). Joint limits (clamp + velocity zeroing), PD motors (with saturation),
-  viscous joint friction, external forces/torques mapped through Jacobians.
+  algebraically the CRBA mass matrix and RNEA bias term, computed via Jacobians.
+  Joint limits (clamp + optional restitution reflection), PD motors (with
+  saturation), viscous joint friction, external forces/torques mapped through
+  Jacobians.
+- **Featherstone ABA** (Phase 2.4, now the default, O(n)): world-frame spatial
+  articulated-inertia recursion sharing the propagation/integration passes with the
+  dense solver — backward pass eliminates child joint accelerations
+  (`D = Sᵀ·IA·S` solves, fixed joints merged rigidly), forward pass substitutes
+  top-down. Handles revolute/prismatic/spherical/fixed joints and branching trees.
+  Parity-verified against the dense solver (analytic pendulum + mixed 6-DOF tree
+  with motor and external force agree to ~1e-6/step). **Bugfix found by parity
+  testing (pre-existing)**: the dense bias force `h` omitted the rotational
+  `I·α_bias` term (only Coriolis `ω×(Iω)` was included); fixed and regression-tested.
+  Note both solvers share the semi-implicit Euler integrator, which drifts ~7%
+  energy over 2 s on a double pendulum at 1/480 s — measured, identical for both
+  solvers, not ABA-introduced.
+- **Link-vs-body collision** (Phase 2.4): optional per-link collision sphere;
+  contacts resolved by one-way generalized position/velocity projection along the
+  contact Jacobian (bodies are not pushed by links — documented limitation).
 - Verified: pendulum period & energy conservation, double-pendulum energy,
   prismatic free-fall, motor tracking + limit clamping, spherical joint stability,
   mass-matrix symmetry/positivity.
@@ -145,7 +188,7 @@ cmake --build build --target AdvancedPhysicsBenchmark && ./build/AdvancedPhysics
 | FEM box 10×10×10 (1331 verts, 6000 tets) | 1.72 ms/step |
 | SDF sphere build (cell 0.04) | 9.0 ms, 7.1 MB grid |
 | SDF sample+gradient | 285 ns/query (200k queries) |
-| Articulation chain (30 links) | 0.24 ms/step |
+| Articulation chain (30 links) | 0.24 ms/step (dense solver; ABA is O(n) and faster for large trees, same integrator) |
 
 Performance notes / known costs: SPH neighbour search goes through a hash map
 per cell lookup (27 cell lookups/particle/pass); a sorted-cell or dense-grid
@@ -154,37 +197,55 @@ above are single-threaded reference numbers.
 
 ## Verification
 
-- New tests: `UnitTests/Physics/AdvancedPhysicsTests.cpp` (suites ParticleTests,
-  FEMTests, SDFTests, ArticulationTests; branches: kernels, hashing vs brute
-  force, PBD chain/plane/SDF collision, SPH settling + momentum conservation,
-  DEM push-apart, lifecycle, multithreaded parity, FEM rest-state stress-free /
+- New tests: `UnitTests/Physics/AdvancedPhysicsTests.cpp` suites ParticleTests,
+  FEMTests, SDFTests, ArticulationTests (Phase 1: kernels, hashing vs brute force,
+  PBD chain/plane/SDF collision, SPH settling + momentum conservation, DEM
+  push-apart, lifecycle, multithreaded parity, FEM rest-state stress-free /
   stretch stress / gravity+ground settling / pinning, SDF analytic+mesh sign &
   push-out, pendulum period+energy, double pendulum, prismatic fall, motor+limits,
-  spherical stability, compute-backend fallback).
-- Full suite (Debug and Release): **800 test cases, all passing**
-  (1044650+ assertions), no regressions in pre-existing tests.
+  spherical stability, compute-backend fallback), plus SDFShapeTests (6),
+  ParticleBodyCouplingTests (7), FEMBodyCouplingTests (5), ArticulationABATests (6)
+  and AdvancedSerializationTests (4) from Phases 2.1–2.5.
+- Full suite (Debug and Release): **828 test cases, all passing**
+  (Debug 1,045,690 / Release 1,048,006 assertions), no regressions in
+  pre-existing tests.
+- Phase 2.5: `ParticleSystem`, `FEMBody`, `SignedDistanceField` and
+  `ArticulatedSystem` are `SerializableObject` + `RefTarget` types with RTTI
+  registration in `RegisterTypes`, round-tripping through ObjectStream (Binary
+  and Text). Primary state only is stored; derived scratch (prev-positions,
+  densities, DOF tables, per-link states) is rebuilt lazily on first use
+  (`EnsureBuffers`/`EnsureStructure` — ObjectStream has no post-load hook), and
+  live pointers (physics systems, filters, velocity fields, SDF colliders) are
+  re-attached by the caller after load. Tests verify exact state round-trips and
+  step-parity between original and restored systems.
 - Builds: Debug and Release, warnings-as-errors clean for new code.
 
 ## Files
 
 Created: `Jolt/Physics/Particles/ParticleSystem.{h,cpp}`,
+`Jolt/Physics/Particles/ParticleBodyCoupler.{h,cpp}`,
 `Jolt/Physics/Particles/ParticleComputeBackend.{h,cpp}`,
 `Jolt/Physics/Deformable/FEMBody.{h,cpp}`,
 `Jolt/Physics/SDF/SignedDistanceField.{h,cpp}`,
+`Jolt/Physics/Collision/Shape/SDFShape.{h,cpp}`,
 `Jolt/Physics/Articulation/ArticulatedSystem.{h,cpp}`,
 `UnitTests/Physics/AdvancedPhysicsTests.cpp`,
 `PerformanceTest/AdvancedPhysicsBenchmark.cpp`, this document.
 Modified: `Jolt/Jolt.cmake` (source list), `UnitTests/UnitTests.cmake`,
-`Build/CMakeLists.txt` (benchmark target).
+`Build/CMakeLists.txt` (benchmark target), `Jolt/RegisterTypes.cpp` (RTTI for
+`SDFShapeSettings` and the four advanced systems).
 
 ## Remaining work (prioritised)
 
 1. GPU particle kernels via existing `ComputeSystem` (+ CUDA/HIP backends) with
-   CPU/GPU parity tests and benchmarks (interface ready).
-2. `SDFShape` as a Jolt `Shape` (dispatch/broadphase integration) and optional
-   narrow-band SDF storage.
-3. Featherstone ABA (O(n)) articulation solver for large trees (API-compatible).
-4. FEM: corotational or XPBD-tet hybrid for stiffer materials; self-collision.
-5. Particle↔rigid-body two-way coupling helpers against `PhysicsSystem` bodies
-   (velocity-field hook exists; impulse exchange to be added).
-6. ObjectStream serialisation for new settings types (currently code-only APIs).
+   CPU/GPU parity tests and benchmarks (interface ready; only when GPU hardware
+   is available to measure).
+2. ABA two-way link↔body impulses (operational-space inertia) to replace the
+   one-way generalized projection; exact non-convex↔SDF shape dispatch
+   (currently bounding-sphere fallback) and narrow-band/sparse SDF storage.
+3. FEM: corotational or XPBD-tet hybrid for stiffer materials; self-collision.
+4. Numerical-robustness expansion: degenerate/extreme-input fuzz-style tests
+   (zero/negative masses and radii, singular Jacobians, huge steps) across the
+   new systems.
+5. Profiling-driven optimisation (SPH cell-lookup layout first; see benchmark
+   notes) — measured before/after, no speculative rewrites.
