@@ -14,6 +14,7 @@
 #include <Jolt/Physics/Collision/ObjectLayer.h>
 #include <Jolt/Physics/Collision/ShapeFilter.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
+#include <Jolt/ObjectStream/SerializableObject.h>
 
 JPH_NAMESPACE_BEGIN
 
@@ -47,6 +48,8 @@ struct ArticulatedLink
 	Vec3				mGravityBiasScale = Vec3(1, 1, 1);		///< Reserved (per-axis gravity scaling, currently unused by solver)
 };
 
+JPH_DECLARE_SERIALIZABLE_OUTSIDE_CLASS(JPH_EXPORT, ArticulatedLink);
+
 /// Per-DOF drive (motor) configuration.
 struct ArticulationMotor
 {
@@ -57,6 +60,8 @@ struct ArticulationMotor
 	float				mMaxForce = FLT_MAX;		///< Torque/force saturation
 	float				mFriction = 0.0f;			///< Viscous joint friction coefficient
 };
+
+JPH_DECLARE_SERIALIZABLE_OUTSIDE_CLASS(JPH_EXPORT, ArticulationMotor);
 
 /// Reduced-coordinate articulation system.
 ///
@@ -84,10 +89,11 @@ enum class EArticulationSolver
 	FeatherstoneABA		///< Featherstone articulated-body algorithm, O(n) (default for large trees)
 };
 
-class JPH_EXPORT ArticulatedSystem : public NonCopyable
+class JPH_EXPORT ArticulatedSystem : public SerializableObject, public RefTarget<ArticulatedSystem>, public NonCopyable
 {
+	JPH_DECLARE_SERIALIZABLE_VIRTUAL(JPH_EXPORT, ArticulatedSystem)
+
 public:
-	JPH_OVERRIDE_NEW_DELETE
 
 						ArticulatedSystem() = default;
 
@@ -193,6 +199,11 @@ private:
 		Vec3			mJointPointWorld = Vec3::sZero();
 	};
 
+	/// Rebuild derived structure (DOF table, per-link states, motor/force
+	/// array sizes) if inconsistent - e.g. after ObjectStream
+	/// deserialization, which restores primary state only. Cheap size
+	/// checks on the fast path.
+	void				EnsureStructure();
 	void				ForwardKinematics(bool inComputeBias);
 	uint				DescendantOrSelf(uint inLink, uint inAncestor) const;
 

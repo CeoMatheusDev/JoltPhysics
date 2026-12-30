@@ -11,6 +11,8 @@
 #include <Jolt/Math/Vec3.h>
 #include <Jolt/Math/Float3.h>
 #include <Jolt/Geometry/AABox.h>
+#include <Jolt/ObjectStream/SerializableObject.h>
+#include <Jolt/Core/Reference.h>
 
 JPH_NAMESPACE_BEGIN
 
@@ -115,13 +117,15 @@ private:
 /// by ParticleBodyCoupler, which queries this system against a
 /// PhysicsSystem's narrowphase; callers may additionally sample body
 /// velocities via SetVelocityField.
-class JPH_EXPORT ParticleSystem : public NonCopyable
+class JPH_EXPORT ParticleSystem : public SerializableObject, public RefTarget<ParticleSystem>, public NonCopyable
 {
+	JPH_DECLARE_SERIALIZABLE_VIRTUAL(JPH_EXPORT, ParticleSystem)
+
 public:
-	JPH_OVERRIDE_NEW_DELETE
 
 	struct DistanceConstraint
 	{
+		JPH_DECLARE_SERIALIZABLE_NON_VIRTUAL(JPH_EXPORT, DistanceConstraint)
 		uint			mA = 0, mB = 0;
 		float			mRestLength = 0.0f;
 		float			mCompliance = 0.0f;	///< XPBD compliance (0 = rigid)
@@ -130,6 +134,7 @@ public:
 
 	struct VolumeConstraint
 	{
+		JPH_DECLARE_SERIALIZABLE_NON_VIRTUAL(JPH_EXPORT, VolumeConstraint)
 		uint			mIndices[4] = { 0, 0, 0, 0 };
 		float			mRestVolume = 0.0f;
 		float			mCompliance = 0.0f;
@@ -138,6 +143,7 @@ public:
 
 	struct PlaneCollider
 	{
+		JPH_DECLARE_SERIALIZABLE_NON_VIRTUAL(JPH_EXPORT, PlaneCollider)
 		Vec3			mNormal = Vec3::sAxisY();
 		float			mOffset = 0.0f;		///< Plane: n.x = offset (solid below/outside)
 		float			mFriction = 0.5f;	///< 0..1
@@ -147,6 +153,7 @@ public:
 	/// All solver parameters for the three modes.
 	struct Settings
 	{
+		JPH_DECLARE_SERIALIZABLE_NON_VIRTUAL(JPH_EXPORT, Settings)
 		EParticleMode	mMode = EParticleMode::PBD;
 		Vec3			mGravity = Vec3(0, -9.81f, 0);
 		float			mDamping = 0.01f;			///< Velocity damping coefficient (1/s-ish blend factor per step clamp)
@@ -252,6 +259,10 @@ public:
 	static float		ViscosityKernelLaplacian(float inDist, float inH);
 
 private:
+	/// Rebuild/resize scratch buffers if sizes are inconsistent with the
+	/// particle arrays (e.g. after ObjectStream deserialization, which
+	/// restores primary state only). Cheap size checks; no-op in normal use.
+	void				EnsureBuffers();
 	void				Integrate(float inDt);
 	void				SolvePBD(float inDt);
 	void				SolveSPH(float inDt, JobSystem *inJobSystem);

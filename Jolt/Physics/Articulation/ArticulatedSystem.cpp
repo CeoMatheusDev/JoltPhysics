@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <Jolt/Jolt.h>
+#include <Jolt/ObjectStream/TypeDeclarations.h>
 #include <Jolt/Physics/Articulation/ArticulatedSystem.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
@@ -12,6 +13,54 @@
 #include <algorithm>
 
 JPH_NAMESPACE_BEGIN
+
+JPH_IMPLEMENT_SERIALIZABLE_OUTSIDE_CLASS(ArticulatedLink)
+{
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mMass)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mInertiaDiagonal)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mCenterOfMass)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mParent)
+	JPH_ADD_ENUM_ATTRIBUTE(ArticulatedLink, mJointType)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mAxis)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mParentAnchor)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mChildAnchor)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mMinAngle)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mMaxAngle)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mHasLimits)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mLimitRestitution)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mCollisionSphereCenter)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mCollisionRadius)
+	JPH_ADD_ATTRIBUTE(ArticulatedLink, mGravityBiasScale)
+}
+
+JPH_IMPLEMENT_SERIALIZABLE_OUTSIDE_CLASS(ArticulationMotor)
+{
+	JPH_ADD_ATTRIBUTE(ArticulationMotor, mEnabled)
+	JPH_ADD_ATTRIBUTE(ArticulationMotor, mTarget)
+	JPH_ADD_ATTRIBUTE(ArticulationMotor, mStiffness)
+	JPH_ADD_ATTRIBUTE(ArticulationMotor, mDamping)
+	JPH_ADD_ATTRIBUTE(ArticulationMotor, mMaxForce)
+	JPH_ADD_ATTRIBUTE(ArticulationMotor, mFriction)
+}
+
+JPH_IMPLEMENT_SERIALIZABLE_VIRTUAL(ArticulatedSystem)
+{
+	JPH_ADD_BASE_CLASS(ArticulatedSystem, SerializableObject)
+
+	JPH_ADD_ATTRIBUTE(ArticulatedSystem, mGravity)
+	JPH_ADD_ATTRIBUTE(ArticulatedSystem, mLinks)
+	JPH_ADD_ATTRIBUTE(ArticulatedSystem, mQ)
+	JPH_ADD_ATTRIBUTE(ArticulatedSystem, mQd)
+	JPH_ADD_ATTRIBUTE(ArticulatedSystem, mMotors)
+	JPH_ADD_ATTRIBUTE(ArticulatedSystem, mNumDOFs)
+	JPH_ADD_ATTRIBUTE(ArticulatedSystem, mNumLinks)
+	JPH_ADD_ENUM_ATTRIBUTE(ArticulatedSystem, mSolver)
+	JPH_ADD_ATTRIBUTE(ArticulatedSystem, mLinkCollisionRestitution)
+	// Not serialized: mDOFs/mLinkDOFStart/mStates (rebuilt by
+	// EnsureStructure), mGeneralizedForces (transient queued forces),
+	// collision filters / PhysicsSystem pointer (live objects; re-attach
+	// with SetPhysicsSystem after load).
+}
 
 namespace
 {
@@ -228,6 +277,7 @@ Vec3 ArticulatedSystem::GetLinkCenterOfMassPosition(uint inLink) const
 
 void ArticulatedSystem::UpdateKinematics()
 {
+	EnsureStructure();
 	ForwardKinematics(false);
 }
 
@@ -438,8 +488,61 @@ void ArticulatedSystem::ComputeGeneralizedForces(Array<float> &outTau) const
 	}
 }
 
+void ArticulatedSystem::EnsureStructure()
+{
+	// Fast path: derived structures already consistent with primary state.
+	if (mLinkDOFStart.size() == mLinks.size() && mStates.size() == mLinks.size()
+		&& uint(mDOFs.size()) == mNumDOFs)
+		return;
+	// Rebuild the DOF table exactly as AddLink would have derived it.
+	mDOFs.clear();
+	mLinkDOFStart.clear();
+	mStates.clear();
+	uint running = 0;
+	for (uint idx = 0; idx < uint(mLinks.size()); ++idx)
+	{
+		const ArticulatedLink &link = mLinks[idx];
+		mStates.push_back(LinkState());
+		if (link.mParent < 0)
+		{
+			mLinkDOFStart.push_back(-1);
+			continue;
+		}
+		uint dofCount = 0;
+		if (link.mJointType == EArticulationJointType::Revolute || link.mJointType == EArticulationJointType::Prismatic)
+			dofCount = 1;
+		else if (link.mJointType == EArticulationJointType::Spherical)
+			dofCount = 3;
+		mLinkDOFStart.push_back(dofCount > 0 ? int(running) : -1);
+		for (uint d = 0; d < dofCount; ++d)
+		{
+			DOFInfo info;
+			info.mLink = idx;
+			info.mJointDOFIndex = d;
+			info.mIsPrismatic = link.mJointType == EArticulationJointType::Prismatic;
+			if (link.mJointType == EArticulationJointType::Spherical)
+				info.mLocalAxis = d == 0 ? Vec3::sAxisX() : (d == 1 ? Vec3::sAxisY() : Vec3::sAxisZ());
+			else
+				info.mLocalAxis = link.mAxis;
+			mDOFs.push_back(info);
+			++running;
+		}
+	}
+	mNumDOFs = running;
+	mNumLinks = uint(mLinks.size());
+	if (mQ.size() != mNumDOFs)
+		mQ.resize(mNumDOFs, 0.0f);
+	if (mQd.size() != mNumDOFs)
+		mQd.resize(mNumDOFs, 0.0f);
+	if (mMotors.size() != mNumDOFs)
+		mMotors.resize(mNumDOFs, ArticulationMotor());
+	if (mGeneralizedForces.size() != mNumDOFs)
+		mGeneralizedForces.resize(mNumDOFs, 0.0f);
+}
+
 void ArticulatedSystem::Step(float inDeltaTime)
 {
+	EnsureStructure();
 	if (inDeltaTime <= 0.0f || mNumDOFs == 0)
 		return;
 	const uint n = mNumDOFs;

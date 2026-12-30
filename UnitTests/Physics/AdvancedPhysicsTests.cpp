@@ -24,6 +24,8 @@
 #include <Jolt/Physics/Collision/CollideSoftBodyVertexIterator.h>
 #include <Jolt/Physics/SoftBody/SoftBodyVertex.h>
 #include <Jolt/Core/StreamWrapper.h>
+#include <Jolt/ObjectStream/ObjectStreamOut.h>
+#include <Jolt/ObjectStream/ObjectStreamIn.h>
 #include <sstream>
 #include <cmath>
 
@@ -1306,5 +1308,180 @@ TEST_SUITE("ArticulationABATests")
 		}
 		CHECK(maxPenetration < 0.05f); // projection keeps the link sphere out of the wall
 		CHECK(maxContacts > 0); // contacts were actually detected and resolved
+	}
+}
+
+TEST_SUITE("AdvancedSerializationTests")
+{
+	TEST_CASE("TestParticleSystemObjectStream")
+	{
+		ParticleSystem::Settings settings;
+		settings.mMode = EParticleMode::PBD;
+		settings.mDamping = 0.05f;
+		settings.mNumIterations = 7;
+		ParticleSystem system(settings);
+		for (uint i = 0; i < 16; ++i)
+			system.AddParticle(Vec3(0.1f * float(i % 4), 0.1f * float(i / 4), 0.0f), Vec3(0.01f * float(i), 0.0f, 0.0f), 1.0f, 0.05f);
+		system.AddDistanceConstraint(0, 1, 0.1f);
+		system.AddDistanceConstraint(5, 9, 0.1f, 0.01f);
+		for (int i = 0; i < 5; ++i)
+			system.Step(1.0f / 60.0f, nullptr);
+
+		// Binary round-trip
+		stringstream stream;
+		CHECK(ObjectStreamOut::sWriteObject(stream, ObjectStreamOut::EStreamType::Binary, system));
+		ParticleSystem *out = nullptr;
+		CHECK(ObjectStreamIn::sReadObject(stream, out));
+		CHECK(out != nullptr);
+		if (out == nullptr)
+			return;
+		CHECK(out->GetNumParticles() == system.GetNumParticles());
+		CHECK(out->GetSettings().mMode == EParticleMode::PBD);
+		CHECK_APPROX_EQUAL(out->GetSettings().mDamping, 0.05f, 1e-7f);
+		CHECK(out->GetSettings().mNumIterations == 7);
+		CHECK(out->GetDistanceConstraints().size() == 2);
+		CHECK_APPROX_EQUAL(out->GetDistanceConstraints()[1].mCompliance, 0.01f, 1e-7f);
+		for (uint i = 0; i < system.GetNumParticles(); ++i)
+		{
+			CHECK_APPROX_EQUAL(out->GetPosition(i).GetX(), system.GetPosition(i).GetX(), 1e-6f);
+			CHECK_APPROX_EQUAL(out->GetVelocity(i).GetY(), system.GetVelocity(i).GetY(), 1e-6f);
+		}
+		// Continuation: both systems evolve identically (EnsureBuffers rebuilds scratch)
+		for (int i = 0; i < 10; ++i)
+		{
+			system.Step(1.0f / 60.0f, nullptr);
+			out->Step(1.0f / 60.0f, nullptr);
+		}
+		for (uint i = 0; i < system.GetNumParticles(); ++i)
+			CHECK((out->GetPosition(i) - system.GetPosition(i)).Length() < 1e-4f);
+		delete out;
+
+		// Text round-trip
+		stringstream text_stream;
+		CHECK(ObjectStreamOut::sWriteObject(text_stream, ObjectStreamOut::EStreamType::Text, system));
+		ParticleSystem *out_text = nullptr;
+		CHECK(ObjectStreamIn::sReadObject(text_stream, out_text));
+		CHECK(out_text != nullptr);
+		if (out_text == nullptr)
+			return;
+		CHECK(out_text->GetNumParticles() == system.GetNumParticles());
+		delete out_text;
+	}
+
+	TEST_CASE("TestFEMBodyObjectStream")
+	{
+		FEMBody::Settings settings;
+		settings.mYoungsModulus = 2.0e5f;
+		settings.mPoissonRatio = 0.4f;
+		settings.mRayleighDamping = 0.05f;
+		FEMBody body(settings);
+		CHECK(body.CreateBoxGrid(Vec3(0, 0, 0), Vec3(0.4f, 0.4f, 0.4f), 2, 2, 2));
+		for (int i = 0; i < 5; ++i)
+			body.Step(1.0f / 60.0f);
+
+		stringstream stream;
+		CHECK(ObjectStreamOut::sWriteObject(stream, ObjectStreamOut::EStreamType::Binary, body));
+		FEMBody *out = nullptr;
+		CHECK(ObjectStreamIn::sReadObject(stream, out));
+		CHECK(out != nullptr);
+		if (out == nullptr)
+			return;
+		CHECK(out->GetNumVertices() == body.GetNumVertices());
+		CHECK(out->GetNumTets() == body.GetNumTets());
+		CHECK_APPROX_EQUAL(out->GetSettings().mYoungsModulus, 2.0e5f, 1.0f);
+		CHECK_APPROX_EQUAL(out->GetSettings().mPoissonRatio, 0.4f, 1e-6f);
+		for (uint i = 0; i < body.GetNumVertices(); ++i)
+		{
+			CHECK((out->GetVertexPosition(i) - body.GetVertexPosition(i)).Length() < 1e-6f);
+			CHECK((out->GetVertexVelocity(i) - body.GetVertexVelocity(i)).Length() < 1e-6f);
+		}
+		for (int i = 0; i < 10; ++i)
+		{
+			body.Step(1.0f / 60.0f);
+			out->Step(1.0f / 60.0f);
+		}
+		for (uint i = 0; i < body.GetNumVertices(); ++i)
+			CHECK((out->GetVertexPosition(i) - body.GetVertexPosition(i)).Length() < 1e-4f);
+		delete out;
+	}
+
+	TEST_CASE("TestSignedDistanceFieldObjectStream")
+	{
+		Ref<SignedDistanceField> sdf = SignedDistanceField::sCreateSphere(1.5f, 0.1f, 0.4f);
+		CHECK(sdf != nullptr);
+		if (sdf == nullptr)
+			return;
+
+		stringstream stream;
+		CHECK(ObjectStreamOut::sWriteObject(stream, ObjectStreamOut::EStreamType::Binary, *sdf));
+		Ref<SignedDistanceField> out;
+		CHECK(ObjectStreamIn::sReadObject(stream, out));
+		CHECK(out != nullptr);
+		if (out == nullptr)
+			return;
+		CHECK_APPROX_EQUAL(out->GetBounds().mMin.GetX(), sdf->GetBounds().mMin.GetX(), 1e-6f);
+		CHECK_APPROX_EQUAL(out->GetCellSize(), sdf->GetCellSize(), 1e-7f);
+		for (int i = 0; i < 27; ++i)
+		{
+			Vec3 p(-1.5f + 0.75f * float(i % 3), -1.5f + 0.75f * float((i / 3) % 3), -1.5f + 0.75f * float(i / 9));
+			CHECK_APPROX_EQUAL(out->Sample(p), sdf->Sample(p), 1e-6f);
+		}
+	}
+
+	TEST_CASE("TestArticulatedSystemObjectStream")
+	{
+		ArticulatedSystem system;
+		ArticulatedLink base;
+		system.AddLink(base);
+		ArticulatedLink link1;
+		link1.mParent = 0;
+		link1.mJointType = EArticulationJointType::Revolute;
+		link1.mAxis = Vec3::sAxisZ();
+		link1.mParentAnchor = Vec3(0.5f, 0, 0);
+		link1.mHasLimits = true;
+		link1.mMinAngle = -1.0f;
+		link1.mMaxAngle = 1.0f;
+		link1.mLimitRestitution = 0.5f;
+		uint l1 = system.AddLink(link1);
+		ArticulatedLink link2;
+		link2.mParent = int(l1);
+		link2.mJointType = EArticulationJointType::Spherical;
+		link2.mParentAnchor = Vec3(0.4f, 0, 0);
+		system.AddLink(link2);
+		ArticulationMotor motor;
+		motor.mEnabled = true;
+		motor.mTarget = 0.3f;
+		motor.mStiffness = 50.0f;
+		motor.mDamping = 2.0f;
+		system.SetMotor(0, motor);
+		for (int i = 0; i < 10; ++i)
+			system.Step(1.0f / 480.0f);
+
+		stringstream stream;
+		CHECK(ObjectStreamOut::sWriteObject(stream, ObjectStreamOut::EStreamType::Binary, system));
+		ArticulatedSystem *out = nullptr;
+		CHECK(ObjectStreamIn::sReadObject(stream, out));
+		CHECK(out != nullptr);
+		if (out == nullptr)
+			return;
+		CHECK(out->GetNumLinks() == system.GetNumLinks());
+		CHECK(out->GetNumDOFs() == system.GetNumDOFs());
+		CHECK(out->GetLink(1).mLimitRestitution == system.GetLink(1).mLimitRestitution);
+		CHECK(out->GetLink(2).mJointType == EArticulationJointType::Spherical);
+		CHECK(out->GetMotor(0).mEnabled);
+		CHECK_APPROX_EQUAL(out->GetMotor(0).mTarget, 0.3f, 1e-6f);
+		for (uint i = 0; i < system.GetNumDOFs(); ++i)
+		{
+			CHECK_APPROX_EQUAL(out->GetPosition(i), system.GetPosition(i), 1e-6f);
+			CHECK_APPROX_EQUAL(out->GetVelocity(i), system.GetVelocity(i), 1e-6f);
+		}
+		for (int i = 0; i < 30; ++i)
+		{
+			system.Step(1.0f / 480.0f);
+			out->Step(1.0f / 480.0f);
+		}
+		for (uint i = 0; i < system.GetNumDOFs(); ++i)
+			CHECK_APPROX_EQUAL(out->GetPosition(i), system.GetPosition(i), 1e-4f);
+		delete out;
 	}
 }

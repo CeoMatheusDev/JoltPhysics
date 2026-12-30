@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <Jolt/Jolt.h>
+#include <Jolt/ObjectStream/TypeDeclarations.h>
 #include <Jolt/Physics/Deformable/FEMBody.h>
 #include <Jolt/Physics/SDF/SignedDistanceField.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -15,6 +16,55 @@
 #include <cmath>
 
 JPH_NAMESPACE_BEGIN
+
+JPH_IMPLEMENT_SERIALIZABLE_NON_VIRTUAL(FEMBody::Settings)
+{
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mYoungsModulus)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mPoissonRatio)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mDensity)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mGravity)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mRayleighDamping)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mNumSubsteps)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mGroundY)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mGroundFriction)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mNodeCollisionRadius)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mBodyFriction)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mBodyRestitution)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mUseBodyMaterial)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mBodyPenetrationSlop)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mBodyBaumgarte)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mBodyMaxRecoveryVelocity)
+	JPH_ADD_ATTRIBUTE(FEMBody::Settings, mRecoverInvertedElements)
+}
+
+JPH_IMPLEMENT_SERIALIZABLE_NON_VIRTUAL(FEMBody::Tet)
+{
+	for (int i = 0; i < 4; ++i)
+		AddSerializableAttributeTyped<uint32>(inRTTI, offsetof(FEMBody::Tet, mIndices) + i * sizeof(uint32),
+			(i == 0) ? "mIdx0" : (i == 1) ? "mIdx1" : (i == 2) ? "mIdx2" : "mIdx3");
+	JPH_ADD_ATTRIBUTE(FEMBody::Tet, mDmInv)
+	JPH_ADD_ATTRIBUTE(FEMBody::Tet, mVolume)
+	JPH_ADD_ATTRIBUTE(FEMBody::Tet, mMu)
+	JPH_ADD_ATTRIBUTE(FEMBody::Tet, mLambda)
+}
+
+JPH_IMPLEMENT_SERIALIZABLE_NON_VIRTUAL(FEMBody::Pin)
+{
+	JPH_ADD_ATTRIBUTE(FEMBody::Pin, mPinned)
+	JPH_ADD_ATTRIBUTE(FEMBody::Pin, mTarget)
+}
+
+JPH_IMPLEMENT_SERIALIZABLE_VIRTUAL(FEMBody)
+{
+	JPH_ADD_BASE_CLASS(FEMBody, SerializableObject)
+
+	JPH_ADD_ATTRIBUTE(FEMBody, mSettings)
+	JPH_ADD_ATTRIBUTE(FEMBody, mPositions)
+	JPH_ADD_ATTRIBUTE(FEMBody, mVelocities)
+	JPH_ADD_ATTRIBUTE(FEMBody, mInvMass)
+	JPH_ADD_ATTRIBUTE(FEMBody, mPins)
+	JPH_ADD_ATTRIBUTE(FEMBody, mTets)
+}
 
 namespace
 {
@@ -349,8 +399,20 @@ void FEMBody::Substep(float inDt)
 		f = Vec3::sZero();
 }
 
+void FEMBody::EnsureBuffers()
+{
+	const uint32 n = uint32(mPositions.size());
+	if (mForces.size() != n)
+		mForces.resize(n, Vec3::sZero());
+	if (mPins.size() != n)
+		mPins.resize(n, Pin());
+	if (mInvMass.size() != n)
+		mInvMass.resize(n, 0.0f);
+}
+
 void FEMBody::Step(float inDeltaTime)
 {
+	EnsureBuffers();
 	if (inDeltaTime <= 0.0f || mTets.empty())
 		return;
 	mLastInvertedCount = 0;

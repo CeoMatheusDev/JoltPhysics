@@ -10,6 +10,7 @@
 #include <Jolt/Core/NonCopyable.h>
 #include <Jolt/Math/Float3.h>
 #include <Jolt/Core/StreamIn.h>
+#include <Jolt/ObjectStream/SerializableObject.h>
 #include <Jolt/Core/StreamOut.h>
 
 JPH_NAMESPACE_BEGIN
@@ -37,10 +38,11 @@ class SignedDistanceField;
 ///
 /// Thread safety: queries are const and may run concurrently from multiple
 /// threads after the field has been built. Building is single-threaded.
-class JPH_EXPORT SignedDistanceField : public RefTarget<SignedDistanceField>, public NonCopyable
+class JPH_EXPORT SignedDistanceField : public SerializableObject, public RefTarget<SignedDistanceField>, public NonCopyable
 {
+	JPH_DECLARE_SERIALIZABLE_VIRTUAL(JPH_EXPORT, SignedDistanceField)
+
 public:
-	JPH_OVERRIDE_NEW_DELETE
 
 	using SDFunction = std::function<float(Vec3Arg inPoint)>;
 

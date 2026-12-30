@@ -13,6 +13,7 @@
 #include <Jolt/Physics/Collision/ObjectLayer.h>
 #include <Jolt/Physics/Collision/ShapeFilter.h>
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
+#include <Jolt/ObjectStream/SerializableObject.h>
 
 JPH_NAMESPACE_BEGIN
 
@@ -38,13 +39,15 @@ class SphereShape;
 ///    (e.g. skinned to a Body's transform),
 ///  - ground-plane and SDF colliders provide collision response,
 ///  - vertex positions/velocities are queryable by the caller.
-class JPH_EXPORT FEMBody : public NonCopyable
+class JPH_EXPORT FEMBody : public SerializableObject, public RefTarget<FEMBody>, public NonCopyable
 {
+	JPH_DECLARE_SERIALIZABLE_VIRTUAL(JPH_EXPORT, FEMBody)
+
 public:
-	JPH_OVERRIDE_NEW_DELETE
 
 	struct Settings
 	{
+		JPH_DECLARE_SERIALIZABLE_NON_VIRTUAL(JPH_EXPORT, Settings)
 		float			mYoungsModulus = 1e5f;			///< Pa
 		float			mPoissonRatio = 0.45f;			///< [-1, 0.5); 0.5 = incompressible
 		float			mDensity = 1000.0f;				///< kg/m^3 (vertex masses derived from element volumes)
@@ -70,10 +73,18 @@ public:
 
 	struct Tet
 	{
+		JPH_DECLARE_SERIALIZABLE_NON_VIRTUAL(JPH_EXPORT, Tet)
 		uint32			mIndices[4] = { 0, 0, 0, 0 };
 		Mat44			mDmInv;							///< Inverse of rest edge matrix (3x3 in upper part)
 		float			mVolume = 0.0f;					///< Rest volume (absolute)
 		float			mMu = 0.0f, mLambda = 0.0f;		///< Cached Lame parameters
+	};
+
+	struct Pin
+	{
+		JPH_DECLARE_SERIALIZABLE_NON_VIRTUAL(JPH_EXPORT, Pin)
+		bool								mPinned = false;
+		Vec3								mTarget = Vec3::sZero();
 	};
 
 						FEMBody() = default;
@@ -151,7 +162,11 @@ public:
 	float				GetElasticEnergy() const;
 
 private:
-	struct Pin { bool mPinned = false; Vec3 mTarget = Vec3::sZero(); };
+
+	/// Rebuild/resize scratch buffers after ObjectStream deserialization:
+	/// forces are re-zeroed, pins resized to vertex count, prev-substep
+	/// positions derived from current positions. Cheap size checks.
+	void				EnsureBuffers();
 	void				AssembleForces(Array<Vec3> &outForces) const;
 	void				Substep(float inDt);
 	void				CollideNodesWithBodies(float inDt);

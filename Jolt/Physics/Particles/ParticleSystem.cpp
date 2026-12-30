@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <Jolt/Jolt.h>
+#include <Jolt/ObjectStream/TypeDeclarations.h>
 #include <Jolt/Physics/Particles/ParticleSystem.h>
 #include <Jolt/Physics/SDF/SignedDistanceField.h>
 #include <Jolt/Core/JobSystem.h>
@@ -10,6 +11,69 @@
 #include <algorithm>
 
 JPH_NAMESPACE_BEGIN
+
+JPH_IMPLEMENT_SERIALIZABLE_NON_VIRTUAL(ParticleSystem::DistanceConstraint)
+{
+	JPH_ADD_ATTRIBUTE(ParticleSystem::DistanceConstraint, mA)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::DistanceConstraint, mB)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::DistanceConstraint, mRestLength)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::DistanceConstraint, mCompliance)
+}
+
+JPH_IMPLEMENT_SERIALIZABLE_NON_VIRTUAL(ParticleSystem::VolumeConstraint)
+{
+	JPH_ADD_ATTRIBUTE(ParticleSystem::VolumeConstraint, mIndices)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::VolumeConstraint, mRestVolume)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::VolumeConstraint, mCompliance)
+}
+
+JPH_IMPLEMENT_SERIALIZABLE_NON_VIRTUAL(ParticleSystem::PlaneCollider)
+{
+	JPH_ADD_ATTRIBUTE(ParticleSystem::PlaneCollider, mNormal)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::PlaneCollider, mOffset)
+}
+
+JPH_IMPLEMENT_SERIALIZABLE_NON_VIRTUAL(ParticleSystem::Settings)
+{
+	JPH_ADD_ENUM_ATTRIBUTE(ParticleSystem::Settings, mMode)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mGravity)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mDamping)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mNumIterations)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mSleepVelocityThreshold)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mRestDensity)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mGasConstant)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mViscosity)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mSmoothingLength)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mSurfaceTension)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mDEMYoungsModulus)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mDEMPoissonRatio)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mDEMFriction)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mDEMRestitution)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mDEMContactDamping)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mBounds)
+	JPH_ADD_ATTRIBUTE(ParticleSystem::Settings, mUseBounds)
+}
+
+JPH_IMPLEMENT_SERIALIZABLE_VIRTUAL(ParticleSystem)
+{
+	JPH_ADD_BASE_CLASS(ParticleSystem, SerializableObject)
+
+	JPH_ADD_ATTRIBUTE(ParticleSystem, mSettings)
+	JPH_ADD_ATTRIBUTE(ParticleSystem, mPosX)
+	JPH_ADD_ATTRIBUTE(ParticleSystem, mPosY)
+	JPH_ADD_ATTRIBUTE(ParticleSystem, mPosZ)
+	JPH_ADD_ATTRIBUTE(ParticleSystem, mVelX)
+	JPH_ADD_ATTRIBUTE(ParticleSystem, mVelY)
+	JPH_ADD_ATTRIBUTE(ParticleSystem, mVelZ)
+	JPH_ADD_ATTRIBUTE(ParticleSystem, mInvMass)
+	JPH_ADD_ATTRIBUTE(ParticleSystem, mRadius)
+	JPH_ADD_ATTRIBUTE(ParticleSystem, mDistanceConstraints)
+	JPH_ADD_ATTRIBUTE(ParticleSystem, mVolumeConstraints)
+	JPH_ADD_ATTRIBUTE(ParticleSystem, mPlanes)
+	// Not serialized: mPrevX/Y/Z (rebuilt lazily), mDensity/mPressure/mForce
+	// (derived scratch), mGrid (rebuilt per step), mSDFColliders and
+	// mVelocityField (live pointers/callbacks; re-attach after load).
+}
 
 // ---------------------------------------------------------------- SpatialHashGrid
 
@@ -640,8 +704,39 @@ void ParticleSystem::SolveDEM(float inDt, JobSystem *inJobSystem)
 	ApplyBounds();
 }
 
+void ParticleSystem::EnsureBuffers()
+{
+	const uint n = GetNumParticles();
+	auto resize_if_needed = [n](Array<float> &inArray, float inFill)
+	{
+		if (inArray.size() != n)
+		{
+			uint32 old = uint32(inArray.size());
+			inArray.resize(n, inFill);
+			for (uint32 i = old; i < n; ++i)
+				inArray[i] = inFill;
+		}
+	};
+	resize_if_needed(mPrevX, 0.0f);
+	resize_if_needed(mPrevY, 0.0f);
+	resize_if_needed(mPrevZ, 0.0f);
+	resize_if_needed(mDensity, mSettings.mRestDensity);
+	resize_if_needed(mPressure, 0.0f);
+	if (mForce.size() != n)
+		mForce.resize(n, Vec3::sZero());
+	// PBD prev-positions derive from current positions (no jump).
+	for (uint i = 0; i < n; ++i)
+		if (mPrevX[i] == 0.0f && mPrevY[i] == 0.0f && mPrevZ[i] == 0.0f)
+		{
+			mPrevX[i] = mPosX[i];
+			mPrevY[i] = mPosY[i];
+			mPrevZ[i] = mPosZ[i];
+		}
+}
+
 void ParticleSystem::Step(float inDeltaTime, JobSystem *inJobSystem)
 {
+	EnsureBuffers();
 	if (inDeltaTime <= 0.0f || GetNumParticles() == 0)
 		return;
 	switch (mSettings.mMode)

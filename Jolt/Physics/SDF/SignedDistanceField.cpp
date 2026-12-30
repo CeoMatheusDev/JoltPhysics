@@ -2,12 +2,26 @@
 // SPDX-License-Identifier: MIT
 
 #include <Jolt/Jolt.h>
+#include <Jolt/ObjectStream/TypeDeclarations.h>
 #include <Jolt/Physics/SDF/SignedDistanceField.h>
 #include <Jolt/Geometry/ClosestPoint.h>
 #include <Jolt/Math/Vec3.h>
 #include <cmath>
 
 JPH_NAMESPACE_BEGIN
+
+JPH_IMPLEMENT_SERIALIZABLE_VIRTUAL(SignedDistanceField)
+{
+	JPH_ADD_BASE_CLASS(SignedDistanceField, SerializableObject)
+
+	JPH_ADD_ATTRIBUTE(SignedDistanceField, mBounds)
+	JPH_ADD_ATTRIBUTE(SignedDistanceField, mCellSize)
+	// mDims is a C array; register its elements individually by offset.
+	AddSerializableAttributeTyped<uint32>(inRTTI, offsetof(SignedDistanceField, mDims) + 0 * sizeof(uint32), "mDimX");
+	AddSerializableAttributeTyped<uint32>(inRTTI, offsetof(SignedDistanceField, mDims) + 1 * sizeof(uint32), "mDimY");
+	AddSerializableAttributeTyped<uint32>(inRTTI, offsetof(SignedDistanceField, mDims) + 2 * sizeof(uint32), "mDimZ");
+	JPH_ADD_ATTRIBUTE(SignedDistanceField, mValues)
+}
 
 SignedDistanceField::SignedDistanceField(SignedDistanceField &&inOther) noexcept :
 	mBounds(inOther.mBounds), mCellSize(inOther.mCellSize), mValues(std::move(inOther.mValues))

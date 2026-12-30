@@ -29,6 +29,10 @@
 #include <Jolt/Physics/Collision/PhysicsMaterialSimple.h>
 #include <Jolt/Physics/SoftBody/SoftBodyShape.h>
 #include <Jolt/Physics/Collision/Shape/SDFShape.h>
+#include <Jolt/Physics/SDF/SignedDistanceField.h>
+#include <Jolt/Physics/Particles/ParticleSystem.h>
+#include <Jolt/Physics/Deformable/FEMBody.h>
+#include <Jolt/Physics/Articulation/ArticulatedSystem.h>
 
 JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, Skeleton)
 JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, SkeletalAnimation)
@@ -61,6 +65,10 @@ JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, GroupFilterTable)
 JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, BodyCreationSettings)
 JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, SoftBodyCreationSettings)
 JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, SDFShapeSettings)
+JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, SignedDistanceField)
+JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, ParticleSystem)
+JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, FEMBody)
+JPH_DECLARE_RTTI_WITH_NAMESPACE_FOR_FACTORY(JPH_EXPORT, JPH, ArticulatedSystem)
 
 JPH_NAMESPACE_BEGIN
 
@@ -185,7 +193,11 @@ void RegisterTypesInternal(uint64 inVersionID)
 		JPH_RTTI(GroupFilterTable),
 		JPH_RTTI(BodyCreationSettings),
 		JPH_RTTI(SoftBodyCreationSettings),
-		JPH_RTTI(SDFShapeSettings)
+		JPH_RTTI(SDFShapeSettings),
+		JPH_RTTI(SignedDistanceField),
+		JPH_RTTI(ParticleSystem),
+		JPH_RTTI(FEMBody),
+		JPH_RTTI(ArticulatedSystem)
 	};
 
 	// Register them all
