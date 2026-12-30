@@ -148,20 +148,25 @@ public:
 	/// Advance the articulation by inDeltaTime (semi-implicit Euler in joint space).
 	void				Step(float inDeltaTime);
 
-	/// Attach a PhysicsSystem for link-vs-body collision (non-owning).
+	/// Attach a PhysicsSystem for two-way link-vs-body collision (non-owning).
 	/// Links with mCollisionRadius > 0 are queried as spheres after each
-	/// Step; penetration is removed by a generalized-coordinate projection
-	/// (position + normal velocity) along the contact Jacobian. This is a
-	/// one-way kinematic response: bodies are not pushed by links (the
-	/// reduced-coordinate impulse would require the operational-space
-	/// inertia); use dense-generalized external forces for two-way effects.
+	/// Step; contacts are resolved with sequential impulses in both
+	/// directions: the generalized impulse M^-1 J^T lambda is applied to
+	/// the articulation and -lambda to the body (effective masses use the
+	/// dense joint-space mass matrix, factorized once per contacting step;
+	/// forward-dynamics accelerations still use the selected solver).
+	/// Systems above 256 DOF, or with a singular mass matrix, fall back to
+	/// the legacy one-way generalized projection (bodies not pushed).
+	/// Sensor bodies are ignored.
 	void				SetPhysicsSystem(PhysicsSystem *inPhysicsSystem) { mPhysicsSystem = inPhysicsSystem; }
 	void				SetBodyFilter(const BodyFilter *inFilter) { mBodyFilter = inFilter; }
 	void				SetObjectLayerFilter(const ObjectLayerFilter *inFilter) { mObjectLayerFilter = inFilter; }
 	void				SetBroadPhaseLayerFilter(const BroadPhaseLayerFilter *inFilter) { mBroadPhaseLayerFilter = inFilter; }
 	void				SetShapeFilter(const ShapeFilter *inFilter) { mShapeFilter = inFilter; }
-	/// Restitution for link-vs-body contacts (0 = inelastic projection).
+	/// Restitution for link-vs-body contacts (combined with the body's by max).
 	void				SetLinkCollisionRestitution(float inRestitution) { mLinkCollisionRestitution = inRestitution; }
+	/// Friction for link-vs-body contacts (combined with the body's by sqrt(product)).
+	void				SetLinkCollisionFriction(float inFriction) { mLinkCollisionFriction = inFriction; }
 	/// Number of link-body contacts resolved in the last Step().
 	uint				GetLastStepLinkContactCount() const { return mLastLinkContactCount; }
 
@@ -217,7 +222,7 @@ private:
 	/// Semi-implicit integration + joint limit clamping (shared by both solvers).
 	void				IntegrateAndClampLimits(const Array<float> &inQdd, float inDeltaTime);
 	/// Link-vs-body collision projection (only when a PhysicsSystem is attached).
-	void				CollideLinksWithBodies(const Array<DynLink> &inDyn, const Array<Vec3> &inDofAxisWorld, const Array<Vec3> &inDofJointWorld);
+	void				CollideLinksWithBodies(const Array<DynLink> &inDyn, const Array<Vec3> &inDofAxisWorld, const Array<Vec3> &inDofJointWorld, float inDeltaTime);
 
 	Vec3				mGravity = Vec3(0, -9.81f, 0);
 	Array<ArticulatedLink> mLinks;
@@ -237,6 +242,7 @@ private:
 	const ShapeFilter *	mShapeFilter = nullptr;
 	Ref<SphereShape>		mLinkQuerySphere;
 	float				mLinkCollisionRestitution = 0.0f;
+	float				mLinkCollisionFriction = 0.5f;
 	uint				mLastLinkContactCount = 0;
 };
 

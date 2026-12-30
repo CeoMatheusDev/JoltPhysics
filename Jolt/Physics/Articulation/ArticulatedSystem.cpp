@@ -5,6 +5,9 @@
 #include <Jolt/ObjectStream/TypeDeclarations.h>
 #include <Jolt/Physics/Articulation/ArticulatedSystem.h>
 #include <Jolt/Physics/PhysicsSystem.h>
+#include <Jolt/Physics/Body/BodyLockInterface.h>
+#include <Jolt/Physics/Body/MotionProperties.h>
+#include <Jolt/Physics/Body/Body.h>
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
@@ -56,6 +59,7 @@ JPH_IMPLEMENT_SERIALIZABLE_VIRTUAL(ArticulatedSystem)
 	JPH_ADD_ATTRIBUTE(ArticulatedSystem, mNumLinks)
 	JPH_ADD_ENUM_ATTRIBUTE(ArticulatedSystem, mSolver)
 	JPH_ADD_ATTRIBUTE(ArticulatedSystem, mLinkCollisionRestitution)
+	JPH_ADD_ATTRIBUTE(ArticulatedSystem, mLinkCollisionFriction)
 	// Not serialized: mDOFs/mLinkDOFStart/mStates (rebuilt by
 	// EnsureStructure), mGeneralizedForces (transient queued forces),
 	// collision filters / PhysicsSystem pointer (live objects; re-attach
@@ -126,6 +130,68 @@ namespace
 			ioB[k] = std::fabs(diag) > 1e-20f ? sum / diag : 0.0f;
 		}
 		return true;
+	}
+
+	// LU factorization with partial pivoting (LAPACK-style row interchanges).
+	// ioA (n x n row-major) is overwritten with L (unit diagonal, multipliers
+	// below diagonal) and U. outPivots[col] = row swapped with col at step col.
+	// Returns false if a pivot is numerically zero (singular matrix).
+	bool sFactorizeLU(Array<float> &ioA, uint inN, Array<int> &outPivots)
+	{
+		outPivots.resize(inN);
+		for (uint col = 0; col < inN; ++col)
+		{
+			uint pivot = col;
+			float best = std::fabs(ioA[col * inN + col]);
+			for (uint row = col + 1; row < inN; ++row)
+			{
+				float v = std::fabs(ioA[row * inN + col]);
+				if (v > best) { best = v; pivot = row; }
+			}
+			if (best < 1e-12f)
+				return false;
+			outPivots[col] = int(pivot);
+			if (pivot != col)
+				for (uint j = 0; j < inN; ++j)
+					std::swap(ioA[col * inN + j], ioA[pivot * inN + j]);
+			float diag = ioA[col * inN + col];
+			for (uint row = col + 1; row < inN; ++row)
+			{
+				float f = ioA[row * inN + col] / diag;
+				ioA[row * inN + col] = f;
+				if (f != 0.0f)
+					for (uint j = col + 1; j < inN; ++j)
+						ioA[row * inN + j] -= f * ioA[col * inN + j];
+			}
+		}
+		return true;
+	}
+
+	// Solve A x = b given the factorization from sFactorizeLU. ioB holds b on
+	// entry and x on exit.
+	void sSolveLU(const Array<float> &inLU, const Array<int> &inPivots, uint inN, float *ioB)
+	{
+		for (uint col = 0; col < inN; ++col)
+		{
+			uint pivot = uint(inPivots[col]);
+			if (pivot != col)
+				std::swap(ioB[col], ioB[pivot]);
+		}
+		for (uint row = 0; row < inN; ++row)
+		{
+			float s = ioB[row];
+			for (uint j = 0; j < row; ++j)
+				s -= inLU[row * inN + j] * ioB[j];
+			ioB[row] = s;
+		}
+		for (uint k = inN; k-- > 0;)
+		{
+			float s = ioB[k];
+			for (uint j = k + 1; j < inN; ++j)
+				s -= inLU[k * inN + j] * ioB[j];
+			float diag = inLU[k * inN + k];
+			ioB[k] = std::fabs(diag) > 1e-20f ? s / diag : 0.0f;
+		}
 	}
 }
 
@@ -623,7 +689,7 @@ void ArticulatedSystem::Step(float inDeltaTime)
 		f = 0.0f;
 	mLastLinkContactCount = 0;
 	if (mPhysicsSystem)
-		CollideLinksWithBodies(dyn, dofAxisWorld, dofJointWorld);
+		CollideLinksWithBodies(dyn, dofAxisWorld, dofJointWorld, inDeltaTime);
 	UpdateKinematics();
 }
 
@@ -1168,13 +1234,15 @@ void ArticulatedSystem::SolveAccelerationsABA(const Array<DynLink> &inDyn, const
 	}
 }
 
-void ArticulatedSystem::CollideLinksWithBodies(const Array<DynLink> &inDyn, const Array<Vec3> &inDofAxisWorld, const Array<Vec3> &inDofJointWorld)
+void ArticulatedSystem::CollideLinksWithBodies(const Array<DynLink> &inDyn, const Array<Vec3> &inDofAxisWorld, const Array<Vec3> &inDofJointWorld, float inDeltaTime)
 {
 	if (!mPhysicsSystem || mLinks.empty())
 		return;
 	if (!mLinkQuerySphere)
 		mLinkQuerySphere = new SphereShape(1.0f);
 	const NarrowPhaseQuery &query = mPhysicsSystem->GetNarrowPhaseQuery();
+	const BodyLockInterface &lockInterface = mPhysicsSystem->GetBodyLockInterface();
+	BodyInterface &bodyInterface = mPhysicsSystem->GetBodyInterface();
 	const BroadPhaseLayerFilter defaultBPFilter;
 	const ObjectLayerFilter defaultObjectFilter;
 	const BodyFilter defaultBodyFilter;
@@ -1188,6 +1256,32 @@ void ArticulatedSystem::CollideLinksWithBodies(const Array<DynLink> &inDyn, cons
 	collideSettings.mCollectFacesMode = ECollectFacesMode::CollectFaces;
 	AllHitCollisionCollector<CollideShapeCollector> collector;
 
+	// ---- Contact detection (unchanged): per-link sphere queries. ----
+	struct Contact
+	{
+		uint			mLink = 0;
+		Vec3			mPoint = Vec3::sZero();		///< Contact point on the link (world)
+		Vec3			mNormal = Vec3::sZero();	///< From body toward link point (world)
+		float			mDepth = 0.0f;
+		BodyID			mBodyID;
+		int				mSnapIndex = -1;
+		// Solver preparation (two-way path)
+		Array<Vec3>		mJacV;						///< Per-DOF point Jacobian vectors (world)
+		Array<float>	mRowN, mMinvN;				///< Normal row and M^-1 * row
+		Array<float>	mRowT, mMinvT;				///< Tangent row and M^-1 * row
+		Vec3			mR = Vec3::sZero();			///< Point relative to body COM
+		Vec3			mTangent = Vec3::sZero();
+		bool			mHasFriction = false;
+		float			mKnLink = 0.0f, mKnBody = 0.0f, mKn = 0.0f;
+		float			mKt = 0.0f;
+		float			mBiasVel = 0.0f, mRestVel = 0.0f;
+		bool			mHasRestitution = false;
+		float			mFrictionMu = 0.0f;
+		float			mLambdaN = 0.0f;			///< Accumulated normal impulse on link (>= 0)
+		float			mLambdaT = 0.0f;			///< Accumulated friction impulse on link along -tangent
+		bool			mActive = false;
+	};
+	Array<Contact> contacts;
 	for (uint i = 1; i < mLinks.size(); ++i)
 	{
 		const ArticulatedLink &link = mLinks[i];
@@ -1198,37 +1292,137 @@ void ArticulatedSystem::CollideLinksWithBodies(const Array<DynLink> &inDyn, cons
 		query.CollideShape(mLinkQuerySphere, Vec3::sReplicate(link.mCollisionRadius), RMat44::sTranslation(RVec3(center)), collideSettings, RVec3::sZero(), collector, bpFilter, objectFilter, bodyFilter, shapeFilter);
 		for (const CollideShapeResult &hit : collector.mHits)
 		{
-			if (hit.mPenetrationDepth <= 0.0f)
+			if (hit.mPenetrationDepth <= 0.0f || hit.mBodyID2 == BodyID())
 				continue;
 			Vec3 axis = hit.mPenetrationAxis;
 			float axisLength = axis.Length();
 			if (axisLength < 1e-8f)
 				continue;
-			Vec3 normal = -axis / axisLength; // from body toward the link point
-			Vec3 point = hit.mContactPointOn1;
-			// Jacobian row (normal-projected) for ancestor-or-self DOFs of link i.
-			float row[64];
-			uint n = mNumDOFs;
-			if (n > 64)
-				continue; // stack scratch guard; systems above 64 DOFs skip link collision projection
+			Contact c;
+			c.mLink = i;
+			c.mPoint = hit.mContactPointOn1;
+			c.mNormal = -axis / axisLength; // from body toward the link point
+			c.mDepth = hit.mPenetrationDepth;
+			c.mBodyID = hit.mBodyID2;
+			contacts.push_back(c);
+		}
+	}
+	if (contacts.empty())
+		return;
+
+	// ---- Body snapshots (sensors dropped). Working velocities are updated
+	// analytically as impulses are applied; totals applied at the end. ----
+	struct BodySnap
+	{
+		BodyID			mBodyID;
+		bool			mIsDynamic = false;
+		Quat			mRotation = Quat::sIdentity();
+		RVec3			mPosition = RVec3::sZero();
+		Vec3			mCenterOfMass = Vec3::sZero();
+		Mat44			mInvInertiaWorld = Mat44::sZero();
+		float			mInvMass = 0.0f;
+		float			mFriction = 0.0f;
+		float			mRestitution = 0.0f;
+		Vec3			mLinVel = Vec3::sZero();	///< Working velocity (updated during solve)
+		Vec3			mAngVel = Vec3::sZero();
+		Vec3			mAccumLinImpulse = Vec3::sZero();
+		Vec3			mAccumAngImpulse = Vec3::sZero();
+	};
+	Array<BodySnap> snaps;
+	auto findOrAddSnap = [&](BodyID inBodyID) -> int
+	{
+		for (uint s = 0; s < snaps.size(); ++s)
+			if (snaps[s].mBodyID == inBodyID)
+				return int(s);
+		BodySnap snap;
+		snap.mBodyID = inBodyID;
+		{
+			BodyLockRead lock(lockInterface, inBodyID);
+			const Body *body = &lock.GetBody();
+			if (!body || body->IsSensor())
+				return -1; // sensors are ignored
+			snap.mIsDynamic = body->GetMotionType() == EMotionType::Dynamic;
+			snap.mRotation = body->GetRotation();
+			snap.mPosition = body->GetPosition();
+			snap.mCenterOfMass = Vec3(body->GetCenterOfMassPosition());
+			snap.mFriction = body->GetFriction();
+			snap.mRestitution = body->GetRestitution();
+			const MotionProperties *mp = body->GetMotionPropertiesUnchecked();
+			if (mp && body->GetMotionType() != EMotionType::Static)
+			{
+				snap.mLinVel = mp->GetLinearVelocity();
+				snap.mAngVel = mp->GetAngularVelocity();
+				snap.mInvMass = snap.mIsDynamic ? mp->GetInverseMassUnchecked() : 0.0f;
+				if (snap.mIsDynamic)
+					snap.mInvInertiaWorld = mp->GetInverseInertiaForRotation(Mat44::sRotation(snap.mRotation));
+			}
+		}
+		snaps.push_back(snap);
+		return int(snaps.size() - 1);
+	};
+	uint writeIndex = 0;
+	for (uint i = 0; i < contacts.size(); ++i)
+	{
+		Contact &c = contacts[i];
+		int snapIndex = findOrAddSnap(c.mBodyID);
+		if (snapIndex < 0)
+			continue;
+		c.mSnapIndex = snapIndex;
+		contacts[writeIndex++] = c;
+	}
+	contacts.resize(writeIndex);
+	if (contacts.empty())
+		return;
+	mLastLinkContactCount = uint(contacts.size());
+
+	const uint n = mNumDOFs;
+
+	// ---- Two-way path preparation: dense mass matrix (factorized once).
+	// Accelerations still come from the selected solver; the factorization
+	// is only used for contact effective masses and generalized impulses.
+	Array<float> lu;
+	Array<int> pivots;
+	bool twoWay = false;
+	if (n > 0 && n <= 256)
+	{
+		Array<float> massMatrix;
+		ComputeMassMatrix(massMatrix);
+		lu = massMatrix;
+		twoWay = sFactorizeLU(lu, n, pivots);
+	}
+
+	if (!twoWay)
+	{
+		// Legacy one-way projection (very large systems or singular mass
+		// matrix): bodies are not pushed. Kept from the original Phase-2.4
+		// implementation so link collision never regresses to nothing.
+		for (const Contact &c : contacts)
+		{
+			Array<float> row(n, 0.0f);
 			float jjT = 0.0f;
+			float jacNormSq = 0.0f;
 			for (uint k = 0; k < n; ++k)
 			{
-				row[k] = 0.0f;
 				const DOFInfo &dof = mDOFs[k];
-				if (!DescendantOrSelf(i, dof.mLink))
+				if (!DescendantOrSelf(c.mLink, dof.mLink))
 					continue;
-				Vec3 jv = dof.mIsPrismatic ? inDofAxisWorld[k] : inDofAxisWorld[k].Cross(point - inDofJointWorld[k]);
-				row[k] = normal.Dot(jv);
+				Vec3 jv = dof.mIsPrismatic ? inDofAxisWorld[k] : inDofAxisWorld[k].Cross(c.mPoint - inDofJointWorld[k]);
+				row[k] = c.mNormal.Dot(jv);
 				jjT += row[k] * row[k];
+				jacNormSq += jv.LengthSq();
 			}
 			if (jjT < 1e-12f)
 				continue;
-			// Generalized position projection: move the contact point along +normal.
-			float corr = hit.mPenetrationDepth * 0.5f / jjT;
+			// Graze guard: if the contact normal is nearly perpendicular to
+			// every achievable point velocity (e.g. sphere pole on a revolute
+			// link), the generalized correction is ill-conditioned and would
+			// inject energy; skip this contact (geometry rotates out of the
+			// graze naturally).
+			if (std::sqrt(jjT) < 0.1f * std::sqrt(jacNormSq))
+				continue;
+			float corr = c.mDepth * 0.5f / jjT;
 			for (uint k = 0; k < n; ++k)
 				mQ[k] += row[k] * corr;
-			// Velocity projection: remove approaching normal velocity (with restitution).
 			float vn = 0.0f;
 			for (uint k = 0; k < n; ++k)
 				vn += row[k] * mQd[k];
@@ -1238,10 +1432,213 @@ void ArticulatedSystem::CollideLinksWithBodies(const Array<DynLink> &inDyn, cons
 				for (uint k = 0; k < n; ++k)
 					mQd[k] += row[k] * impulse;
 			}
-			++mLastLinkContactCount;
+		}
+		return;
+	}
+
+	// Coupler-consistent solver constants.
+	constexpr float cSlop = 0.001f;
+	constexpr float cBaumgarte = 0.2f;
+	// Lower than the particle coupler's 10 m/s: generalized coordinates can
+	// amplify a separation-velocity target (delta_qd ~ target / J_n), so a
+	// deep spawn overlap must not fling the articulation.
+	constexpr float cMaxBiasVel = 3.0f;
+	constexpr float cRestitutionThreshold = 1.0f;
+	constexpr float cPositionCorrection = 0.5f;
+	const float invDt = inDeltaTime > 0.0f ? 1.0f / inDeltaTime : 0.0f;
+
+	auto solveMinv = [&](const Array<float> &inRow) -> Array<float>
+	{
+		Array<float> x = inRow;
+		sSolveLU(lu, pivots, n, x.data());
+		return x;
+	};
+	auto bodyInvEffMass = [](const BodySnap &inSnap, Vec3Arg inR, Vec3Arg inDir) -> float
+	{
+		if (!inSnap.mIsDynamic)
+			return 0.0f;
+		Vec3 ang = inSnap.mInvInertiaWorld.Multiply3x3(inR.Cross(inDir));
+		return inSnap.mInvMass + inDir.Dot(ang.Cross(inR));
+	};
+
+	for (Contact &c : contacts)
+	{
+		const BodySnap &snap = snaps[c.mSnapIndex];
+		c.mJacV.resize(n, Vec3::sZero());
+		c.mRowN.resize(n, 0.0f);
+		for (uint k = 0; k < n; ++k)
+		{
+			const DOFInfo &dof = mDOFs[k];
+			if (!DescendantOrSelf(c.mLink, dof.mLink))
+				continue;
+			Vec3 jv = dof.mIsPrismatic ? inDofAxisWorld[k] : inDofAxisWorld[k].Cross(c.mPoint - inDofJointWorld[k]);
+			c.mJacV[k] = jv;
+			c.mRowN[k] = c.mNormal.Dot(jv);
+		}
+		c.mMinvN = solveMinv(c.mRowN);
+		c.mKnLink = 0.0f;
+		for (uint k = 0; k < n; ++k)
+			c.mKnLink += c.mRowN[k] * c.mMinvN[k];
+		c.mR = c.mPoint - snap.mCenterOfMass;
+		c.mKnBody = bodyInvEffMass(snap, c.mR, c.mNormal);
+		c.mKn = c.mKnLink + c.mKnBody;
+		if (!std::isfinite(c.mKn) || c.mKn < 1e-12f)
+			continue; // cannot move along the normal; leave unresolved
+		// Graze guard: if neither side has meaningful inverse effective mass
+		// along the normal (static body + link geometry insensitive to qd,
+		// e.g. sphere pole on a revolute link), the generalized response is
+		// ill-conditioned (corrections scale as 1/|J_n|) and would inject
+		// energy; skip the contact. When only the link side is insensitive
+		// (knLink ~ 0, e.g. prismatic axis perpendicular to the normal) the
+		// body-side response is still well-posed and proceeds.
+		if (c.mKnLink < 1e-3f && c.mKnBody < 1e-3f)
+			continue;
+
+		Vec3 vBodyPoint = snap.mLinVel + snap.mAngVel.Cross(c.mR);
+		Vec3 vLinkPoint = Vec3::sZero();
+		for (uint k = 0; k < n; ++k)
+			vLinkPoint += c.mJacV[k] * mQd[k];
+		Vec3 vRel = vLinkPoint - vBodyPoint;
+		float vn0 = c.mNormal.Dot(vRel);
+
+		float e = std::max(mLinkCollisionRestitution, snap.mRestitution);
+		if (vn0 < -cRestitutionThreshold && e > 0.0f)
+		{
+			c.mHasRestitution = true;
+			c.mRestVel = -e * vn0;
+		}
+		float pen = std::max(0.0f, c.mDepth - cSlop);
+		c.mBiasVel = std::min(pen * cBaumgarte * invDt, cMaxBiasVel);
+
+		// Friction tangent: direction of relative tangential motion.
+		Vec3 vtVec = vRel - c.mNormal * vn0;
+		float vtLen = vtVec.Length();
+		c.mFrictionMu = std::sqrt(std::max(0.0f, mLinkCollisionFriction) * std::max(0.0f, snap.mFriction));
+		if (vtLen > 1e-9f && c.mFrictionMu > 0.0f)
+		{
+			c.mTangent = vtVec / vtLen;
+			c.mRowT.resize(n, 0.0f);
+			for (uint k = 0; k < n; ++k)
+				c.mRowT[k] = c.mTangent.Dot(c.mJacV[k]);
+			c.mMinvT = solveMinv(c.mRowT);
+			float ktLink = 0.0f;
+			for (uint k = 0; k < n; ++k)
+				ktLink += c.mRowT[k] * c.mMinvT[k];
+			float ktBody = bodyInvEffMass(snap, c.mR, c.mTangent);
+			// Same graze criterion as the normal direction.
+			if (ktLink >= 1e-3f || ktBody >= 1e-3f)
+			{
+				float kt = ktLink + ktBody;
+				if (kt > 1e-12f && std::isfinite(kt))
+			{
+					c.mKt = kt;
+					c.mHasFriction = true;
+				}
+			}
+		}
+		c.mActive = true;
+	}
+
+	// Positional correction, split by inverse-effective-mass shares.
+	for (const Contact &c : contacts)
+	{
+		if (!c.mActive)
+			continue;
+		const BodySnap &snap = snaps[c.mSnapIndex];
+		float corrTotal = std::max(0.0f, c.mDepth - cSlop) * cPositionCorrection;
+		if (corrTotal <= 0.0f)
+			continue;
+		if (c.mKnLink > 1e-12f)
+		{
+			float alpha = corrTotal * (c.mKnLink / c.mKn) / c.mKnLink;
+			for (uint k = 0; k < n; ++k)
+				mQ[k] += c.mMinvN[k] * alpha;
+		}
+		if (snap.mIsDynamic && c.mKnBody > 0.0f)
+		{
+			float corrBody = corrTotal * (c.mKnBody / c.mKn);
+			RVec3 newPos = snap.mPosition - RVec3(c.mNormal * corrBody);
+			bodyInterface.SetPosition(snap.mBodyID, newPos, EActivation::Activate);
 		}
 	}
-}
 
+	auto linkPointVelocity = [&](const Contact &inC) -> Vec3
+	{
+		Vec3 v = Vec3::sZero();
+		for (uint k = 0; k < n; ++k)
+			if (mQd[k] != 0.0f)
+				v += inC.mJacV[k] * mQd[k];
+		return v;
+	};
+	auto applyBodyImpulse = [&](BodySnap &inSnap, const Contact &inC, Vec3Arg inImpulseOnBody)
+	{
+		if (!inSnap.mIsDynamic)
+			return;
+		inSnap.mAccumLinImpulse += inImpulseOnBody;
+		Vec3 angImpulse = inC.mR.Cross(inImpulseOnBody);
+		inSnap.mAccumAngImpulse += angImpulse;
+		inSnap.mLinVel += inImpulseOnBody * inSnap.mInvMass;
+		inSnap.mAngVel += inSnap.mInvInertiaWorld.Multiply3x3(angImpulse);
+	};
+
+	// Sequential impulses (normal + friction). Link receives +lambdaN along
+	// the normal row and -lambdaT along the tangent row; the body receives
+	// exactly the opposite impulses.
+	constexpr int cNumIterations = 3;
+	for (int iter = 0; iter < cNumIterations; ++iter)
+	{
+		for (Contact &c : contacts)
+		{
+			if (!c.mActive)
+				continue;
+			BodySnap &snap = snaps[c.mSnapIndex];
+			Vec3 vBody = snap.mLinVel + snap.mAngVel.Cross(c.mR);
+			Vec3 vRel = linkPointVelocity(c) - vBody;
+			float vn = c.mNormal.Dot(vRel);
+			float target = c.mBiasVel;
+			if (c.mHasRestitution)
+				target = std::max(target, c.mRestVel);
+			float dLambda = (target - vn) / c.mKn;
+			float newLambda = std::max(0.0f, c.mLambdaN + dLambda);
+			dLambda = newLambda - c.mLambdaN;
+			c.mLambdaN = newLambda;
+			if (dLambda != 0.0f)
+			{
+				for (uint k = 0; k < n; ++k)
+					mQd[k] += c.mMinvN[k] * dLambda;
+				applyBodyImpulse(snap, c, -c.mNormal * dLambda);
+			}
+
+			if (c.mHasFriction && c.mLambdaN > 0.0f)
+			{
+				vBody = snap.mLinVel + snap.mAngVel.Cross(c.mR);
+				vRel = linkPointVelocity(c) - vBody;
+				float vt = c.mTangent.Dot(vRel);
+				float maxFriction = c.mFrictionMu * c.mLambdaN;
+				float dLambdaT = vt / c.mKt;
+				float newLambdaT = Clamp(c.mLambdaT + dLambdaT, -maxFriction, maxFriction);
+				dLambdaT = newLambdaT - c.mLambdaT;
+				c.mLambdaT = newLambdaT;
+				if (dLambdaT != 0.0f)
+				{
+					for (uint k = 0; k < n; ++k)
+						mQd[k] -= c.mMinvT[k] * dLambdaT;
+					applyBodyImpulse(snap, c, c.mTangent * dLambdaT);
+				}
+			}
+		}
+	}
+
+	// Apply accumulated body impulses once.
+	for (const BodySnap &snap : snaps)
+	{
+		if (!snap.mIsDynamic)
+			continue;
+		if (snap.mAccumLinImpulse != Vec3::sZero())
+			bodyInterface.AddImpulse(snap.mBodyID, snap.mAccumLinImpulse);
+		if (snap.mAccumAngImpulse != Vec3::sZero())
+			bodyInterface.AddAngularImpulse(snap.mBodyID, snap.mAccumAngImpulse);
+	}
+}
 
 JPH_NAMESPACE_END

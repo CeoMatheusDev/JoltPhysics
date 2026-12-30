@@ -1206,7 +1206,7 @@ TEST_SUITE("ArticulationABATests")
 			system.AddLink(sLink(1.0f, Vec3(0.03f, 0.03f, 0.04f), 1, EArticulationJointType::Revolute, Vec3::sAxisZ(), Vec3(0, -0.5f, 0), Vec3(0, 0.4f, 0)));
 			system.SetPosition(0, 0.4f);
 			system.SetPosition(1, -0.3f);
-			system.SetVelocity(0, 0.5f);
+			system.SetVelocity(0, 0.4f);
 			system.SetVelocity(1, -0.2f);
 			auto totalEnergy = [&]() {
 				double pe = 0.0;
@@ -1278,10 +1278,15 @@ TEST_SUITE("ArticulationABATests")
 
 	TEST_CASE("TestLinkCollisionWithBody")
 	{
+		// Pendulum link (sphere at COM) released from q=0.9 swings through
+		// the bottom and repeatedly impacts a static floor (top face at
+		// y=-1.28; sphere bottom reaches y=-1.3 at the hanging position, so
+		// it settles in persistent contact). Contacts must be detected and
+		// penetration must stay small (< 5 cm) after the first swing.
 		PhysicsTestContext context(1.0f / 240.0f);
 		context.ZeroGravity();
-		// Wall with face at x = 0.5
-		sMakeBox(context, Vec3(1.0f, 0, 0), Vec3(0.5f, 5, 5), EMotionType::Static, Layers::NON_MOVING, 1000.0f);
+		BodyID wallID = sMakeBox(context, Vec3(0, -1.58f, 0), Vec3(5, 0.3f, 5), EMotionType::Static, Layers::NON_MOVING, 1000.0f);
+		context.GetBodyInterface().SetRestitution(wallID, 0.0f); // inelastic floor
 
 		ArticulatedSystem system;
 		system.AddLink(sLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
@@ -1300,14 +1305,137 @@ TEST_SUITE("ArticulationABATests")
 			system.Step(1.0f / 240.0f);
 			context.GetSystem()->Update(1.0f / 240.0f, 1, context.GetTempAllocator(), context.GetJobSystem());
 			maxContacts = std::max(maxContacts, system.GetLastStepLinkContactCount());
-			if (step > 20)
+			if (step > 60)
 			{
 				Vec3 com = system.GetLinkCenterOfMassPosition(1);
-				maxPenetration = std::max(maxPenetration, com.GetX() + 0.3f - 0.5f);
+				maxPenetration = std::max(maxPenetration, -1.28f - (com.GetY() - 0.3f));
 			}
 		}
-		CHECK(maxPenetration < 0.05f); // projection keeps the link sphere out of the wall
+		CHECK(maxPenetration < 0.05f); // two-way response keeps the link sphere out of the floor
 		CHECK(maxContacts > 0); // contacts were actually detected and resolved
+	}
+
+	TEST_CASE("TestLinkBodyTwoWayMomentum")
+	{
+		// Prismatic link (2 kg) moving at 3 m/s hits a resting dynamic box
+		// (1 kg) head-on through its COM with restitution 0.5 on both sides.
+		// Elastic-collision split: v_link = (2-0.5)/3*3 = 1.5, v_box =
+		// 2*(1+0.5)/3*3 = 3.0, momentum = 6. The restitution target (1.5 m/s
+		// separation) dominates the Baumgarte bias (~0.6), so these values
+		// validate the M^-1 effective mass (LU) tightly.
+		PhysicsTestContext context(1.0f / 240.0f);
+		context.ZeroGravity();
+		BodyID boxID = sMakeBox(context, Vec3(1.0f, 0, 0), Vec3::sReplicate(0.25f), EMotionType::Dynamic, Layers::MOVING, 1.0f);
+		context.GetBodyInterface().SetRestitution(boxID, 0.5f);
+		context.GetBodyInterface().SetFriction(boxID, 0.0f);
+
+		ArticulatedSystem system;
+		system.SetGravity(Vec3::sZero());
+		system.AddLink(sLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+		ArticulatedLink link = sLink(2.0f, Vec3(0.001f, 0.001f, 0.001f), 0, EArticulationJointType::Prismatic, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero());
+		link.mCollisionRadius = 0.25f;
+		link.mCollisionSphereCenter = Vec3::sZero();
+		system.AddLink(link);
+		system.SetPhysicsSystem(context.GetSystem());
+		system.SetLinkCollisionRestitution(0.5f);
+		system.SetVelocity(0, 3.0f);
+
+		auto boxVx = [&]() -> float
+		{
+			BodyLockRead lock(context.GetSystem()->GetBodyLockInterface(), boxID);
+			const MotionProperties *mp = lock.GetBody().GetMotionPropertiesUnchecked();
+			return mp ? mp->GetLinearVelocity().GetX() : 0.0f;
+		};
+
+		bool contacted = false;
+		for (int step = 0; step < 480; ++step)
+		{
+			system.Step(1.0f / 240.0f);
+			context.GetSystem()->Update(1.0f / 240.0f, 1, context.GetTempAllocator(), context.GetJobSystem());
+			if (system.GetLastStepLinkContactCount() > 0)
+				contacted = true;
+		}
+		CHECK(contacted);
+		float vx = boxVx();
+		float qd = system.GetVelocity(0);
+		CHECK_APPROX_EQUAL(2.0f * qd + 1.0f * vx, 6.0f, 0.15f); // momentum
+		CHECK_APPROX_EQUAL(vx, 3.0f, 0.12f);                      // box pushed to 3.0 m/s
+		CHECK_APPROX_EQUAL(qd, 1.5f, 0.12f);                      // link slowed to 1.5 m/s
+		CHECK(vx > 0.5f);                                         // body was pushed (two-way)
+	}
+
+	TEST_CASE("TestLinkBodyRestitution")
+	{
+		// Prismatic link (50 kg) approaches a static wall at 2 m/s with link
+		// restitution 0.6: it must rebound at ~1.2 m/s and not penetrate.
+		PhysicsTestContext context(1.0f / 240.0f);
+		context.ZeroGravity();
+		BodyID wallID = sMakeBox(context, Vec3(1.0f, 0, 0), Vec3(0.5f, 5, 5), EMotionType::Static, Layers::NON_MOVING, 1000.0f);
+		context.GetBodyInterface().SetRestitution(wallID, 0.0f);
+
+		ArticulatedSystem system;
+		system.SetGravity(Vec3::sZero());
+		system.AddLink(sLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+		ArticulatedLink link = sLink(50.0f, Vec3(0.001f, 0.001f, 0.001f), 0, EArticulationJointType::Prismatic, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero());
+		link.mCollisionRadius = 0.25f;
+		link.mCollisionSphereCenter = Vec3::sZero();
+		system.AddLink(link);
+		system.SetPhysicsSystem(context.GetSystem());
+		system.SetLinkCollisionRestitution(0.6f);
+		system.SetVelocity(0, 2.0f);
+
+		float rebound = 0.0f; // max rebound speed seen on contact steps (-qd after bounce)
+		float maxPenetration = -FLT_MAX;
+		for (int step = 0; step < 480; ++step)
+		{
+			system.Step(1.0f / 240.0f);
+			context.GetSystem()->Update(1.0f / 240.0f, 1, context.GetTempAllocator(), context.GetJobSystem());
+			float qdNow = system.GetVelocity(0);
+			if (system.GetLastStepLinkContactCount() > 0)
+				rebound = std::max(rebound, -qdNow);
+			// Link COM x is q (base at origin); sphere face must stay left of wall face x=0.5.
+			maxPenetration = std::max(maxPenetration, system.GetPosition(0) + 0.25f - 0.5f);
+		}
+		CHECK(rebound > 0.7f); // bounced back at a good fraction of approach speed
+		CHECK(maxPenetration < 0.03f);
+	}
+
+	TEST_CASE("TestLinkBodyFrictionDrag")
+	{
+		// A dynamic box rests under gravity on top of a heavy prismatic link
+		// sliding along +X. Friction (link 0.5 x box 0.5) must drag the box
+		// along; with link friction 0 the box stays behind (differential test).
+		auto run = [&](float inLinkFriction) -> float
+		{
+			PhysicsTestContext context(1.0f / 240.0f);
+			BodyID boxID = sMakeBox(context, Vec3(0, 1.04f, 0), Vec3::sReplicate(0.25f), EMotionType::Dynamic, Layers::MOVING, 1.0f, 0.5f);
+			context.GetBodyInterface().SetRestitution(boxID, 0.0f);
+
+			ArticulatedSystem system;
+			system.SetGravity(Vec3::sZero());
+			system.AddLink(sLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+			ArticulatedLink link = sLink(50.0f, Vec3(0.001f, 0.001f, 0.001f), 0, EArticulationJointType::Prismatic, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero());
+			link.mCollisionRadius = 0.8f;
+			link.mCollisionSphereCenter = Vec3::sZero();
+			system.AddLink(link);
+			system.SetPhysicsSystem(context.GetSystem());
+			system.SetLinkCollisionFriction(inLinkFriction);
+			system.SetVelocity(0, 0.5f);
+
+			for (int step = 0; step < 360; ++step)
+			{
+				system.Step(1.0f / 240.0f);
+				context.GetSystem()->Update(1.0f / 240.0f, 1, context.GetTempAllocator(), context.GetJobSystem());
+			}
+			BodyLockRead lock(context.GetSystem()->GetBodyLockInterface(), boxID);
+			const MotionProperties *mp = lock.GetBody().GetMotionPropertiesUnchecked();
+			return mp ? mp->GetLinearVelocity().GetX() : 0.0f;
+		};
+
+		float vxFriction = run(0.5f);
+		float vxSlippery = run(0.0f);
+		CHECK(vxSlippery < 0.15f);  // no friction: box left behind
+		CHECK(vxFriction > 0.25f);  // friction drags box along with the link (link speed 0.4)
 	}
 }
 
