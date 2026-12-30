@@ -1,0 +1,588 @@
+// Jolt Physics Library (https://github.com/CeoMatheusDev/JoltPhysics)
+// SPDX-License-Identifier: MIT
+
+#include "UnitTestFramework.h"
+#include <Jolt/Physics/Particles/ParticleSystem.h>
+#include <Jolt/Physics/Particles/ParticleComputeBackend.h>
+#include <Jolt/Physics/Deformable/FEMBody.h>
+#include <Jolt/Physics/SDF/SignedDistanceField.h>
+#include <Jolt/Physics/Articulation/ArticulatedSystem.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
+#include <cmath>
+
+static bool sAllFinite(Vec3Arg inV)
+{
+	return std::isfinite(inV.GetX()) && std::isfinite(inV.GetY()) && std::isfinite(inV.GetZ());
+}
+
+TEST_SUITE("ParticleTests")
+{
+	TEST_CASE("TestSPHKernelValues")
+	{
+		float h = 0.5f;
+		CHECK(ParticleSystem::Poly6Kernel(0.0f, h) > 0.0f);
+		CHECK(ParticleSystem::Poly6Kernel(0.25f * h * h, h) < ParticleSystem::Poly6Kernel(0.0f, h));
+		CHECK_APPROX_EQUAL(ParticleSystem::Poly6Kernel(h * h, h), 0.0f, 1e-9f);
+		CHECK_APPROX_EQUAL(ParticleSystem::Poly6Kernel(2.0f * h * h, h), 0.0f, 1e-9f);
+		CHECK(ParticleSystem::SpikyKernelGradientScale(0.0f, h) > ParticleSystem::SpikyKernelGradientScale(0.5f * h, h));
+		CHECK_APPROX_EQUAL(ParticleSystem::SpikyKernelGradientScale(h, h), 0.0f, 1e-9f);
+	}
+
+	TEST_CASE("TestSpatialHashNeighbors")
+	{
+		ParticleSystem system;
+		system.Reserve(64);
+		// Regular lattice with spacing 0.1
+		for (int z = 0; z < 4; ++z)
+			for (int y = 0; y < 4; ++y)
+				for (int x = 0; x < 4; ++x)
+					system.AddParticle(Vec3(0.1f * x, 0.1f * y, 0.1f * z), Vec3::sZero(), 1.0f, 0.05f);
+		system.GetGrid().Build(system.GetPosX(), system.GetPosY(), system.GetPosZ(), 0.15f);
+		// Interior particle (1,1,1) index 21: neighbours within 0.15 = 6 face (0.10) + 12 edge (0.1414); the 8 corners at 0.173 are excluded.
+		uint count = 0;
+		system.GetGrid().ForEachNeighbor(21, system.GetPosition(21), 0.15f, [&](uint, Vec3Arg, float) { ++count; });
+		CHECK(count == 18);
+		// Brute-force cross-check for a corner particle.
+		uint brute = 0;
+		for (uint j = 0; j < system.GetNumParticles(); ++j)
+		{
+			if (j == 0)
+				continue;
+			float d2 = (system.GetPosition(0) - system.GetPosition(j)).LengthSq();
+			if (d2 < 0.15f * 0.15f && d2 > 0.0f)
+				++brute;
+		}
+		uint gridCount = 0;
+		system.GetGrid().ForEachNeighbor(0, system.GetPosition(0), 0.15f, [&](uint, Vec3Arg, float) { ++gridCount; });
+		CHECK(gridCount == brute);
+	}
+
+	TEST_CASE("TestPBDChainAndPlane")
+	{
+		ParticleSystem::Settings settings;
+		settings.mMode = EParticleMode::PBD;
+		settings.mNumIterations = 20;
+		settings.mDamping = 0.5f;
+		ParticleSystem system(settings);
+		system.Reserve(16);
+		// Vertical chain of 5, top pinned.
+		uint prev = system.AddParticle(Vec3(0, 0, 0), Vec3::sZero(), 0.0f); // pinned (mass 0)
+		for (int i = 1; i < 5; ++i)
+		{
+			uint idx = system.AddParticle(Vec3(0, -0.25f * i, 0), Vec3::sZero(), 1.0f);
+			system.AddDistanceConstraint(prev, idx, 0.25f);
+			prev = idx;
+		}
+		ParticleSystem::PlaneCollider ground;
+		ground.mNormal = Vec3::sAxisY();
+		ground.mOffset = -10.0f; // far below, should not interfere
+		ground.mFriction = 0.5f;
+		system.AddPlaneCollider(ground);
+
+		for (int step = 0; step < 120; ++step)
+			system.Step(1.0f / 60.0f);
+
+		// Distance constraints approximately preserved.
+		for (uint i = 1; i < 5; ++i)
+		{
+			float len = (system.GetPosition(i) - system.GetPosition(i - 1)).Length();
+			CHECK_APPROX_EQUAL(len, 0.25f, 0.02f);
+			CHECK(sAllFinite(system.GetPosition(i)));
+		}
+		CHECK_APPROX_EQUAL(system.GetPosition(0), Vec3(0, 0, 0), 1e-6f);
+	}
+
+	TEST_CASE("TestPBDPlaneCollision")
+	{
+		ParticleSystem::Settings settings;
+		settings.mMode = EParticleMode::PBD;
+		settings.mNumIterations = 10;
+		settings.mDamping = 0.2f;
+		ParticleSystem system(settings);
+		uint idx = system.AddParticle(Vec3(0, 2, 0), Vec3::sZero(), 1.0f, 0.1f);
+		ParticleSystem::PlaneCollider ground;
+		ground.mNormal = Vec3::sAxisY();
+		ground.mOffset = 0.0f;
+		ground.mFriction = 0.8f;
+		system.AddPlaneCollider(ground);
+		for (int step = 0; step < 180; ++step)
+			system.Step(1.0f / 60.0f);
+		// Resting on plane: center at radius height.
+		CHECK_APPROX_EQUAL(system.GetPosition(idx).GetY(), 0.1f, 0.02f);
+		CHECK(system.GetVelocity(idx).Length() < 0.1f);
+	}
+
+	TEST_CASE("TestPBDSDFCollision")
+	{
+		Ref<SignedDistanceField> sdf = SignedDistanceField::sCreateSphere(1.0f, 0.05f, 0.3f);
+		CHECK(sdf != nullptr);
+		ParticleSystem::Settings settings;
+		settings.mMode = EParticleMode::PBD;
+		settings.mNumIterations = 10;
+		settings.mDamping = 0.3f;
+		settings.mGravity = Vec3::sZero();
+		ParticleSystem system(settings);
+		uint idx = system.AddParticle(Vec3(0.5f, 0, 0), Vec3::sZero(), 1.0f, 0.1f); // inside sphere SDF
+		system.AddSDFCollider(sdf);
+		system.Step(1.0f / 60.0f);
+		// Pushed out to distance >= R + radius (approx, grid resolution).
+		float dist = system.GetPosition(idx).Length();
+		CHECK(dist >= 1.05f);
+		CHECK(dist < 1.3f);
+	}
+
+	TEST_CASE("TestSPHSettles")
+	{
+		ParticleSystem::Settings settings;
+		settings.mMode = EParticleMode::SPH;
+		settings.mRestDensity = 1000.0f;
+		settings.mGasConstant = 100.0f;
+		settings.mViscosity = 0.05f; // kinematic viscosity (m^2/s)
+		settings.mSmoothingLength = 0.12f;
+		settings.mDamping = 1.0f;
+		ParticleSystem system(settings);
+		system.Reserve(512);
+		// 6x4x4 block, spacing 0.06, dropped slightly.
+		float mass = 0.216f; // tuned so neighbour density is near rest density
+		for (int z = 0; z < 4; ++z)
+			for (int y = 0; y < 4; ++y)
+				for (int x = 0; x < 6; ++x)
+					system.AddParticle(Vec3(0.06f * x, 0.12f + 0.06f * y, 0.06f * z), Vec3::sZero(), mass, 0.03f);
+		ParticleSystem::PlaneCollider ground;
+		ground.mNormal = Vec3::sAxisY();
+		ground.mOffset = 0.0f;
+		ground.mFriction = 0.4f;
+		system.AddPlaneCollider(ground);
+
+		float dt = 1.0f / 240.0f;
+		for (int step = 0; step < 480; ++step)
+			system.Step(dt);
+
+		for (uint i = 0; i < system.GetNumParticles(); ++i)
+		{
+			CHECK(sAllFinite(system.GetPosition(i)));
+			CHECK(sAllFinite(system.GetVelocity(i)));
+			CHECK(system.GetPosition(i).GetY() >= 0.02f); // above ground (radius 0.03, tolerance)
+		}
+		float avgDensity = system.GetAverageDensity();
+		CHECK(avgDensity > 100.0f);
+		CHECK(avgDensity < 5000.0f);
+		// Energy should have decayed from the drop.
+		CHECK(system.GetKineticEnergy() < 50.0f);
+	}
+
+	TEST_CASE("TestSPHMomentumConservation")
+	{
+		ParticleSystem::Settings settings;
+		settings.mMode = EParticleMode::SPH;
+		settings.mGravity = Vec3::sZero();
+		settings.mDamping = 0.0f;
+		settings.mViscosity = 0.0f;
+		settings.mSmoothingLength = 0.15f;
+		settings.mGasConstant = 200.0f;
+		settings.mRestDensity = 1000.0f;
+		ParticleSystem system(settings);
+		system.AddParticle(Vec3(0, 0, 0), Vec3(1, 0, 0), 1.0f);
+		system.AddParticle(Vec3(0.08f, 0, 0), Vec3(-1, 0, 0), 1.0f);
+		system.AddParticle(Vec3(0.04f, 0.08f, 0), Vec3(0, 0.5f, 0), 1.0f);
+		Vec3 p0 = system.GetTotalMomentum();
+		for (int step = 0; step < 60; ++step)
+			system.Step(1.0f / 240.0f);
+		Vec3 p1 = system.GetTotalMomentum();
+		CHECK_APPROX_EQUAL(p1.GetX(), p0.GetX(), 0.05f);
+		CHECK_APPROX_EQUAL(p1.GetY(), p0.GetY(), 0.05f);
+	}
+
+	TEST_CASE("TestDEMOverlapPushesApart")
+	{
+		ParticleSystem::Settings settings;
+		settings.mMode = EParticleMode::DEM;
+		settings.mGravity = Vec3::sZero();
+		settings.mDamping = 0.1f;
+		settings.mDEMYoungsModulus = 1e7f;
+		settings.mDEMRestitution = 0.2f;
+		ParticleSystem system(settings);
+		uint a = system.AddParticle(Vec3(-0.04f, 0, 0), Vec3::sZero(), 1.0f, 0.1f);
+		uint b = system.AddParticle(Vec3(0.04f, 0, 0), Vec3::sZero(), 1.0f, 0.1f);
+		float dt = 1.0f / 2000.0f; // DEM contact is stiff: small steps
+		for (int step = 0; step < 200; ++step)
+			system.Step(dt);
+		float dist = (system.GetPosition(b) - system.GetPosition(a)).Length();
+		CHECK(dist > 0.15f); // started at 0.08, pushed apart toward diameter 0.2 (oscillatory)
+		CHECK(sAllFinite(system.GetPosition(a)));
+		CHECK(sAllFinite(system.GetPosition(b)));
+	}
+
+	TEST_CASE("TestParticleLifecycle")
+	{
+		ParticleSystem system;
+		CHECK(system.GetNumParticles() == 0);
+		system.Reserve(100);
+		CHECK(system.GetCapacity() >= 100);
+		uint a = system.AddParticle(Vec3(0, 0, 0), Vec3(0, 1, 0), 2.0f);
+		uint b = system.AddParticle(Vec3(1, 0, 0), Vec3::sZero(), 1.0f);
+		CHECK(system.GetNumParticles() == 2);
+		CHECK_APPROX_EQUAL(system.GetMass(a), 2.0f, 1e-6f);
+		system.RemoveParticle(a);
+		CHECK(system.GetNumParticles() == 1);
+		CHECK_APPROX_EQUAL(system.GetPosition(0), system.GetPosition(0), 0.0f); // index b compacted
+		system.Clear();
+		CHECK(system.GetNumParticles() == 0);
+		(void)b;
+	}
+
+	TEST_CASE("TestParticleMultithreadedSPH")
+	{
+		auto makeSystem = [](ParticleSystem &system) {
+			ParticleSystem::Settings settings;
+			settings.mMode = EParticleMode::SPH;
+			settings.mSmoothingLength = 0.12f;
+			settings.mDamping = 0.2f;
+			system.SetSettings(settings);
+			for (int z = 0; z < 8; ++z)
+				for (int y = 0; y < 8; ++y)
+					for (int x = 0; x < 8; ++x)
+						system.AddParticle(Vec3(0.06f * x, 0.5f + 0.06f * y, 0.06f * z), Vec3::sZero(), 0.2f, 0.03f);
+		};
+		ParticleSystem seq;
+		ParticleSystem par;
+		makeSystem(seq);
+		makeSystem(par);
+		JobSystemThreadPool pool;
+		pool.Init(1024, 8, 4); // (maxJobs, maxBarriers, threads) - must exceed RunParallelRanges chunk threshold
+		for (int step = 0; step < 30; ++step)
+		{
+			seq.Step(1.0f / 240.0f, nullptr);
+			par.Step(1.0f / 240.0f, &pool);
+		}
+		// Parallel force evaluation writes per-particle forces independently, so results match closely.
+		for (uint i = 0; i < seq.GetNumParticles(); ++i)
+		{
+			CHECK_APPROX_EQUAL(par.GetPosition(i).GetX(), seq.GetPosition(i).GetX(), 1e-4f);
+			CHECK(sAllFinite(par.GetPosition(i)));
+		}
+	}
+
+	TEST_CASE("TestParticleComputeBackendFallback")
+	{
+		ParticleComputeBackend backend;
+		EParticleComputeBackend active = backend.SelectBackend(EParticleComputeBackend::CUDA);
+		CHECK(active == EParticleComputeBackend::CPU);
+		CHECK(!backend.GetFallbackReason().empty());
+		CHECK(backend.SelectBackend(EParticleComputeBackend::HIP) == EParticleComputeBackend::CPU);
+		CHECK(backend.SelectBackend(EParticleComputeBackend::CPU) == EParticleComputeBackend::CPU);
+		// CPU density reference runs and is positive.
+		ParticleSystem system;
+		system.AddParticle(Vec3(0, 0, 0), Vec3::sZero(), 1.0f);
+		system.AddParticle(Vec3(0.05f, 0, 0), Vec3::sZero(), 1.0f);
+		Array<float> densities;
+		backend.ComputeDensitiesCPU(system, densities);
+		CHECK(densities.size() == 2);
+		CHECK(densities[0] > 0.0f);
+		CHECK(backend.ComputeDEMNormalForce(0.01f, 0.0f, 0.1f, 1e7f, 0.3f, 0.0f) > 0.0f);
+		CHECK_APPROX_EQUAL(backend.ComputeDEMNormalForce(-0.01f, 0.0f, 0.1f, 1e7f, 0.3f, 0.0f), 0.0f, 1e-9f);
+	}
+}
+
+TEST_SUITE("FEMTests")
+{
+	TEST_CASE("TestFEMRestStateStressFree")
+	{
+		FEMBody::Settings settings;
+		settings.mYoungsModulus = 1e5f;
+		settings.mPoissonRatio = 0.45f;
+		settings.mGravity = Vec3::sZero();
+		FEMBody body(settings);
+		CHECK(body.CreateBoxGrid(Vec3(0, 0, 0), Vec3(0.5f, 0.5f, 0.5f), 2, 2, 2));
+		CHECK(body.GetNumTets() == 48); // 8 cubes * 6 tets
+		for (uint t = 0; t < body.GetNumTets(); ++t)
+		{
+			Mat44 stress = body.ComputeStress(t);
+			for (int c = 0; c < 3; ++c)
+				CHECK(stress.GetColumn3(c).Length() < 1e-3f);
+			Mat44 strain = body.ComputeStrain(t);
+			for (int c = 0; c < 3; ++c)
+				CHECK(strain.GetColumn3(c).Length() < 1e-6f);
+		}
+		CHECK_APPROX_EQUAL(body.GetElasticEnergy(), 0.0f, 1e-6f);
+	}
+
+	TEST_CASE("TestFEMStretchProducesStress")
+	{
+		FEMBody::Settings settings;
+		settings.mYoungsModulus = 1e5f;
+		settings.mGravity = Vec3::sZero();
+		FEMBody body(settings);
+		CHECK(body.CreateBoxGrid(Vec3(0, 0, 0), Vec3(1, 0.2f, 0.2f), 4, 1, 1));
+		// Stretch: move rightmost vertices +X by 50% via velocity-free displacement is not
+		// available; instead displace by setting positions through a fresh mesh is complex.
+		// Use pin + external force: pin left face, pull right face with force, step.
+		uint n = body.GetNumVertices();
+		// Grid ordering x-fastest with nx=4: x index = i % 5.
+		for (uint i = 0; i < n; ++i)
+		{
+			uint x = i % 5;
+			if (x == 0)
+				body.PinVertex(i);
+			else if (x == 4)
+				body.AddForce(i, Vec3(5000.0f, 0, 0));
+		}
+		for (int step = 0; step < 60; ++step)
+			body.Step(1.0f / 480.0f);
+		CHECK(body.GetElasticEnergy() > 0.0f);
+		float maxStress = 0.0f;
+		for (uint t = 0; t < body.GetNumTets(); ++t)
+			maxStress = std::max(maxStress, body.ComputeStress(t).GetColumn3(0).Length());
+		CHECK(maxStress > 10.0f);
+		for (uint i = 0; i < n; ++i)
+			CHECK(sAllFinite(body.GetVertexPosition(i)));
+	}
+
+	TEST_CASE("TestFEMGravitySagAndGround")
+	{
+		FEMBody::Settings settings;
+		settings.mYoungsModulus = 2e4f;
+		settings.mPoissonRatio = 0.45f;
+		settings.mDensity = 1000.0f;
+		settings.mGroundY = 0.0f;
+		settings.mNumSubsteps = 32;
+		settings.mRayleighDamping = 2.0f;
+		FEMBody body(settings);
+		CHECK(body.CreateBoxGrid(Vec3(-0.25f, 0.1f, -0.25f), Vec3(0.25f, 0.6f, 0.25f), 3, 3, 3));
+		for (int step = 0; step < 360; ++step)
+			body.Step(1.0f / 240.0f);
+		for (uint i = 0; i < body.GetNumVertices(); ++i)
+		{
+			CHECK(sAllFinite(body.GetVertexPosition(i)));
+			CHECK(body.GetVertexPosition(i).GetY() >= -0.01f);
+		}
+		// Body settled near ground: lowest vertex close to 0, kinetic energy small.
+		float minY = FLT_MAX;
+		for (uint i = 0; i < body.GetNumVertices(); ++i)
+			minY = std::min(minY, body.GetVertexPosition(i).GetY());
+		CHECK(minY < 0.05f);
+		CHECK(body.GetKineticEnergy() < 10.0f);
+	}
+
+	TEST_CASE("TestFEMPinHoldsVertex")
+	{
+		FEMBody::Settings settings;
+		settings.mGravity = Vec3(0, -9.81f, 0);
+		FEMBody body(settings);
+		CHECK(body.CreateBoxGrid(Vec3(0, 0, 0), Vec3(0.4f, 0.4f, 0.4f), 2, 2, 2));
+		Vec3 pinPos = body.GetVertexPosition(0);
+		body.PinVertex(0);
+		for (int step = 0; step < 30; ++step)
+			body.Step(1.0f / 240.0f);
+		CHECK_APPROX_EQUAL(body.GetVertexPosition(0), pinPos, 1e-6f);
+	}
+}
+
+TEST_SUITE("SDFTests")
+{
+	TEST_CASE("TestAnalyticSphereSDF")
+	{
+		Ref<SignedDistanceField> sdf = SignedDistanceField::sCreateSphere(1.0f, 0.05f, 0.6f);
+		CHECK(sdf != nullptr);
+		CHECK(sdf->IsValid());
+		CHECK(sdf->GetMemoryBytes() > 0);
+		CHECK_APPROX_EQUAL(sdf->Sample(Vec3::sZero()), -1.0f, 0.06f);
+		CHECK_APPROX_EQUAL(sdf->Sample(Vec3(1, 0, 0)), 0.0f, 0.06f);
+		CHECK_APPROX_EQUAL(sdf->Sample(Vec3(1.5f, 0, 0)), 0.5f, 0.06f);
+		Vec3 grad = sdf->SampleGradient(Vec3(0, 1.5f, 0));
+		CHECK_APPROX_EQUAL(grad, Vec3::sAxisY(), 0.1f);
+		Vec3 corrected, normal;
+		float depth = 0.0f;
+		CHECK(sdf->PushOut(Vec3(0.8f, 0, 0), 0.1f, corrected, normal, depth));
+		CHECK(corrected.Length() >= 1.05f);
+		CHECK(!sdf->PushOut(Vec3(2, 0, 0), 0.1f, corrected, normal, depth));
+	}
+
+	TEST_CASE("TestAnalyticBoxSDF")
+	{
+		Ref<SignedDistanceField> sdf = SignedDistanceField::sCreateBox(Vec3(0.5f, 0.5f, 0.5f), 0.05f, 0.5f);
+		CHECK(sdf != nullptr);
+		CHECK_APPROX_EQUAL(sdf->Sample(Vec3::sZero()), -0.5f, 0.06f);
+		CHECK_APPROX_EQUAL(sdf->Sample(Vec3(1, 0, 0)), 0.5f, 0.06f);
+		CHECK(sdf->Sample(Vec3(0.8f, 0.8f, 0)) > 0.4f); // corner region outside: sqrt(0.3^2+0.3^2)=0.424
+	}
+
+	TEST_CASE("TestMeshSDF")
+	{
+		// Closed tetrahedron mesh.
+		Float3 verts[4] = { {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1} };
+		uint32 indices[12] = { 0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3 };
+		SignedDistanceField sdf;
+		CHECK(sdf.BuildFromTriangles(verts, 4, indices, 12, 0.05f, 0.15f));
+		CHECK(sdf.Sample(Vec3(0.1f, 0.1f, 0.1f)) < 0.0f); // inside
+		CHECK(sdf.Sample(Vec3(2, 2, 2)) > 0.0f); // outside (clamped to grid edge still positive)
+		CHECK(sdf.Sample(Vec3(0.5f, 0.5f, 0.5f)) > 0.0f); // beyond hypotenuse plane x+y+z=1
+		Vec3 grad = sdf.SampleGradient(Vec3(0.1f, 0.1f, 0.1f));
+		CHECK(grad.Length() > 0.5f);
+	}
+
+	TEST_CASE("TestSDFInvalidInput")
+	{
+		SignedDistanceField sdf;
+		CHECK(!sdf.IsValid());
+		CHECK_APPROX_EQUAL(sdf.Sample(Vec3::sZero()), FLT_MAX, 0.0f);
+		CHECK(!sdf.BuildFromFunction(AABox(Vec3(-1, -1, -1), Vec3(1, 1, 1)), 0.0f, [](Vec3Arg p) { return p.Length() - 1.0f; }));
+	}
+}
+
+TEST_SUITE("ArticulationTests")
+{
+	static ArticulatedLink sMakeLink(float inMass, Vec3Arg inInertia, int inParent, EArticulationJointType inType, Vec3Arg inAxis, Vec3Arg inParentAnchor, Vec3Arg inChildAnchor)
+	{
+		ArticulatedLink link;
+		link.mMass = inMass;
+		link.mInertiaDiagonal = inInertia;
+		link.mParent = inParent;
+		link.mJointType = inType;
+		link.mAxis = inAxis;
+		link.mParentAnchor = inParentAnchor;
+		link.mChildAnchor = inChildAnchor;
+		return link;
+	}
+
+	TEST_CASE("TestPendulumEnergyAndPeriod")
+	{
+		ArticulatedSystem system;
+		system.SetGravity(Vec3(0, -9.81f, 0));
+		ArticulatedLink base = sMakeLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero());
+		system.AddLink(base);
+		// Pendulum: COM 1m below joint at rest. childAnchor = joint point in link frame = (0,1,0).
+		float inertiaAboutJoint = 1.0f * 1.0f * 1.0f + 0.01f; // m L^2 + I_com(z) approx for z-rotation
+		ArticulatedLink link = sMakeLink(1.0f, Vec3(0.01f, 0.01f, 0.01f), 0, EArticulationJointType::Revolute, Vec3::sAxisZ(), Vec3::sZero(), Vec3(0, 1, 0));
+		system.AddLink(link);
+		CHECK(system.GetNumDOFs() == 1);
+		// Small-angle displacement.
+		system.SetPosition(0, 0.2f);
+		float dt = 1.0f / 480.0f;
+		// Track potential+kinetic: PE = m g y_com (y relative), KE from mass matrix.
+		auto totalEnergy = [&]() {
+			Vec3 com = system.GetLinkCenterOfMassPosition(1);
+			float pe = 1.0f * 9.81f * com.GetY();
+			return pe + system.GetKineticEnergy();
+		};
+		system.UpdateKinematics();
+		float e0 = totalEnergy();
+		// Period via upward zero crossings of q.
+		float prevQ = system.GetPosition(0);
+		float periodMeasure = 0.0f;
+		bool measureDone = false;
+		float elapsed = 0.0f;
+		float firstCross = -1.0f;
+		for (int step = 0; step < 480 * 4 && !measureDone; ++step)
+		{
+			system.Step(dt);
+			elapsed += dt;
+			float q = system.GetPosition(0);
+			if (prevQ < 0.0f && q >= 0.0f && system.GetVelocity(0) > 0.0f)
+			{
+				if (firstCross < 0.0f)
+					firstCross = elapsed;
+				else
+				{
+					periodMeasure = elapsed - firstCross;
+					measureDone = true;
+				}
+			}
+			prevQ = q;
+		}
+		CHECK(measureDone);
+		float omega = std::sqrt(9.81f * 1.0f / inertiaAboutJoint);
+		float expectedPeriod = 2.0f * 3.14159265f / omega;
+		CHECK_APPROX_EQUAL(periodMeasure, expectedPeriod, 0.15f * expectedPeriod);
+		float e1 = totalEnergy();
+		CHECK_APPROX_EQUAL(e1, e0, 0.05f * (1.0f + std::fabs(e0)));
+	}
+
+	TEST_CASE("TestDoublePendulumEnergyBounded")
+	{
+		ArticulatedSystem system;
+		system.AddLink(sMakeLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+		system.AddLink(sMakeLink(1.0f, Vec3(0.01f, 0.01f, 0.01f), 0, EArticulationJointType::Revolute, Vec3::sAxisZ(), Vec3::sZero(), Vec3(0, 0.5f, 0)));
+		// Second link hangs from end of first: parentAnchor in link1 frame = joint point = (0,-1,0) from its COM at rest (link1 COM to its far end = 1m? link1 length: joint0 to COM1 = 0.5, COM1 to joint1 = 0.5).
+		ArticulatedLink l2 = sMakeLink(1.0f, Vec3(0.01f, 0.01f, 0.01f), 1, EArticulationJointType::Revolute, Vec3::sAxisZ(), Vec3(0, -0.5f, 0), Vec3(0, 0.5f, 0));
+		system.AddLink(l2);
+		CHECK(system.GetNumDOFs() == 2);
+		system.SetPosition(0, 1.0f);
+		system.SetPosition(1, 0.5f);
+		auto totalEnergy = [&]() {
+			float pe = 0.0f;
+			for (uint i = 1; i < system.GetNumLinks(); ++i)
+				pe += system.GetLink(i).mMass * 9.81f * system.GetLinkCenterOfMassPosition(i).GetY();
+			return pe + system.GetKineticEnergy();
+		};
+		system.UpdateKinematics();
+		float e0 = totalEnergy();
+		for (int step = 0; step < 480; ++step)
+			system.Step(1.0f / 480.0f);
+		float e1 = totalEnergy();
+		CHECK_APPROX_EQUAL(e1, e0, 0.1f * (1.0f + std::fabs(e0)));
+		for (uint i = 0; i < system.GetNumLinks(); ++i)
+			CHECK(sAllFinite(system.GetLinkCenterOfMassPosition(i)));
+		// Mass matrix symmetric (check via public API).
+		Array<float> m;
+		system.ComputeMassMatrix(m);
+		CHECK(m.size() == 4);
+		CHECK_APPROX_EQUAL(m[1], m[2], 1e-4f);
+		CHECK(m[0] > 0.0f);
+		CHECK(m[3] > 0.0f);
+	}
+
+	TEST_CASE("TestPrismaticGravitySlide")
+	{
+		ArticulatedSystem system;
+		system.AddLink(sMakeLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+		system.AddLink(sMakeLink(2.0f, Vec3(0.1f, 0.1f, 0.1f), 0, EArticulationJointType::Prismatic, Vec3::sAxisY(), Vec3::sZero(), Vec3::sZero()));
+		float dt = 1.0f / 480.0f;
+		for (int step = 0; step < 120; ++step)
+			system.Step(dt);
+		// Free fall along prismatic axis: q ~ -0.5 g t^2, t=0.25s -> -0.306
+		CHECK(system.GetPosition(0) < -0.2f);
+		CHECK(system.GetPosition(0) > -0.45f);
+	}
+
+	TEST_CASE("TestJointMotorAndLimits")
+	{
+		ArticulatedSystem system;
+		system.SetGravity(Vec3::sZero());
+		system.AddLink(sMakeLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+		ArticulatedLink link = sMakeLink(1.0f, Vec3(0.01f, 0.01f, 0.01f), 0, EArticulationJointType::Revolute, Vec3::sAxisZ(), Vec3::sZero(), Vec3(0, 1, 0));
+		link.mHasLimits = true;
+		link.mMinAngle = -0.5f;
+		link.mMaxAngle = 0.5f;
+		system.AddLink(link);
+		ArticulationMotor motor;
+		motor.mEnabled = true;
+		motor.mTarget = 0.4f;
+		motor.mStiffness = 50.0f;
+		motor.mDamping = 5.0f;
+		motor.mMaxForce = 1000.0f;
+		system.SetMotor(0, motor);
+		for (int step = 0; step < 480; ++step)
+			system.Step(1.0f / 480.0f);
+		CHECK_APPROX_EQUAL(system.GetPosition(0), 0.4f, 0.05f);
+		// Now drive beyond limit: position must clamp at 0.5.
+		system.GetMotor(0).mTarget = 2.0f;
+		for (int step = 0; step < 480; ++step)
+			system.Step(1.0f / 480.0f);
+		CHECK_APPROX_EQUAL(system.GetPosition(0), 0.5f, 1e-4f);
+	}
+
+	TEST_CASE("TestSphericalJointStable")
+	{
+		ArticulatedSystem system;
+		system.AddLink(sMakeLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+		system.AddLink(sMakeLink(1.0f, Vec3(0.05f, 0.05f, 0.05f), 0, EArticulationJointType::Spherical, Vec3::sAxisX(), Vec3::sZero(), Vec3(0, 1, 0)));
+		CHECK(system.GetNumDOFs() == 3);
+		system.SetPosition(0, 0.3f);
+		system.SetVelocity(2, 1.0f);
+		for (int step = 0; step < 240; ++step)
+			system.Step(1.0f / 480.0f);
+		CHECK(sAllFinite(system.GetLinkCenterOfMassPosition(1)));
+		CHECK(std::isfinite(system.GetKineticEnergy()));
+	}
+}

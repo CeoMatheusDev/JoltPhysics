@@ -1,0 +1,190 @@
+# Physics Expansion — Development Log
+
+This document tracks the audit and incremental implementation of advanced
+physics subsystems in this Jolt fork (base: Jolt 5.7.0, commit `89f6709`).
+Statuses: **NOT AUDITED / ALREADY IMPLEMENTED / NOT IMPLEMENTED / IN PROGRESS /
+IMPLEMENTED / TESTED / OPTIMIZED**. A feature is only marked IMPLEMENTED/TESTED
+when code exists and tests pass (see *Verification* below).
+
+## Phase 1 — Repository audit
+
+| Area | Finding | Status |
+|---|---|---|
+| Rigid body core, broad/narrow phase, constraints (hinge/slider/6DOF/…) | Full-featured, untouched | ALREADY IMPLEMENTED |
+| SoftBody (XPBD distance/shear/bend/LRA, pressure, skinned, Cosserat rods, shape collision) | Complete constraint-based system in `Jolt/Physics/SoftBody` | ALREADY IMPLEMENTED |
+| Hair (GPU compute strands, scalp skinning, grid velocity) | Complete compute-based system in `Jolt/Physics/Hair`, driven through `ComputeSystem` | ALREADY IMPLEMENTED |
+| Vehicle (wheeled/tracked/motorcycle, anti-roll bars, differentials) | Complete in `Jolt/Physics/Vehicle` | ALREADY IMPLEMENTED |
+| Character / Ragdoll | Complete | ALREADY IMPLEMENTED |
+| Compute abstraction (`ComputeSystem/Buffer/Queue/Shader`, CPU/VK/DX12/MTL/WGPU backends) | Exists in `Jolt/Compute`; no CUDA/HIP; particle workloads not dispatched to GPU | ALREADY IMPLEMENTED (abstraction) / IN PROGRESS (particle kernels) |
+| Standalone particle system (PBD/SPH/DEM) | Missing | **IMPLEMENTED + TESTED** (this cycle) |
+| FEM tetrahedral deformable bodies | Missing (SoftBody covers XPBD cloth/volumes only) | **IMPLEMENTED + TESTED** |
+| Signed distance fields | Missing (only analytic helpers) | **IMPLEMENTED + TESTED** (dense grid; Shape integration remaining) |
+| Reduced-coordinate articulations | Missing (constraint joint chains only, no ABA/CRBA) | **IMPLEMENTED + TESTED** (Jacobian formulation) |
+| Cloth | Via SoftBody; standalone PBD now also available | ALREADY IMPLEMENTED + extended |
+
+Existing systems (SoftBody/Hair/Vehicle) were **not modified**: the audit found
+no limitation that required changing them, per the "only modify when a real
+limitation is identified" rule. New subsystems are independent and interoperate
+through documented hooks (velocity fields, pin targets, SDF colliders).
+
+## Phase 2 — Particles (`Jolt/Physics/Particles/ParticleSystem`)
+
+- **Storage**: true Structure-of-Arrays (`mPosX/Y/Z`, `mVelX/Y/Z`, prev positions,
+  invMass, radius, density, pressure). Preallocation via `Reserve()`; steady-state
+  `Step()` performs no heap allocation outside the reused spatial hash.
+- **Spatial partitioning**: uniform spatial hash grid (`SpatialHashGrid`), cell size
+  ≥ search radius, counting-sort bucketing into a contiguous index buffer,
+  27-cell neighbour stencil. Verified against brute force in tests.
+- **PBD**: semi-implicit Euler prediction + Gauss–Seidel XPBD distance constraints
+  (compliance `α`, accumulated λ) and tetrahedral volume constraints, iterated a
+  configurable number of times; velocities updated from positions; plane/SDF/bounds
+  collision at position level with frictional velocity-level response.
+- **SPH**: weakly-compressible SPH — Poly6 density, EOS `p = k(ρ−ρ₀)` (clamped to
+  `[0.5,1.5]ρ₀` for explicit stability), spiky-gradient pressure acceleration,
+  kinematic-viscosity acceleration, XSPH velocity smoothing (Jacobi, momentum-
+  conserving pairwise weighting), internal substepping (≤1/960 s). Pairwise terms
+  are symmetrised so total momentum is conserved in the absence of external forces
+  (covered by a dedicated test).
+- **DEM**: Hertz-style normal contact (`kₙ = 2E*√(R*δ)`) with damping, Coulomb-clamped
+  tangential force, configurable friction/restitution-style damping; internal
+  substepping (≤1/1000 s). **Limitation**: DEM requires small steps for stiff
+  contacts; substepping mitigates but very stiff/dense DEM may want position-based
+  contact. Forces are computed per-particle (race-free without atomics).
+- **Coupling**: `VelocityField` callback imposes a rigid-body/platform velocity;
+  `AddForce` queues external forces; plane colliders and SDF colliders (below)
+  provide world collision; `Bounds` provide AABB containment.
+- **Parallelism**: density/force/XSPH/DEM loops are range-partitioned over a
+  `JobSystem` barrier when one is supplied (results identical to sequential;
+  verified to 1e-4 in tests).
+
+## Phase 3 — FEM (`Jolt/Physics/Deformable/FEMBody`)
+
+- Tetrahedral volume mesh (`SetMesh`, plus `CreateBoxGrid` 6-tet-per-voxel generator).
+- Material: compressible **Neo-Hookean** `P(F) = μ(F − F⁻ᵀ) + λ ln(J)F⁻ᵀ` (Lame
+  parameters from E, ν). Corotational FEM was evaluated and rejected for this cycle
+  because Jolt's `Mat44` has no polar decomposition; Neo-Hookean needs only `F⁻ᵀ`,
+  is stable for moderate/large deformation, and preserves volume well. Documented
+  limitation: stiff materials need small substeps (`mNumSubsteps`).
+- Force assembly `fₐ = −V·P·∇φₐ` (shape gradients = rows of `DmInv`); lumped vertex
+  masses from element volumes; semi-implicit Euler + Rayleigh (mass) damping;
+  ground-plane and SDF collision with friction/contact damping; pinned vertices
+  (kinematic targets, e.g. skinned to a `Body` transform by the caller).
+- Stress/strain/energy queries: `ComputeStress` (first Piola–Kirchhoff),
+  `ComputeStrain` (Green–Lagrange), `GetElasticEnergy`, `GetKineticEnergy`.
+- **Numerical safeguards** (documented, only active in ill-posed states): `F⁻ᵀ`
+  column-norm clamp + `ln J` clamp when `J < 0.05` (inverted/degenerate elements,
+  e.g. at impact), and a 100 m/s velocity clamp. These do not trigger in
+  well-posed simulation (`J ≈ 1`).
+- Independence from SoftBody is deliberate (hyperelastic FEM vs XPBD constraints);
+  interoperability is via pin targets, external forces, and shared SDF colliders.
+
+## Phase 4 — SDF (`Jolt/Physics/SDF/SignedDistanceField`)
+
+- **Representation choice**: dense uniform grid + trilinear interpolation
+  (4 bytes/node, bounded O(1) queries, no allocation after build, thread-safe reads).
+  Sparse/hierarchical grids were evaluated and deferred: for the narrow-band
+  push-out use case (particles/FEM near a surface) dense grids win on simplicity
+  and cache behaviour; memory scaling is the documented trade-off.
+- **Generation**: from an analytic SDF lambda (`BuildFromFunction`), from a closed
+  triangle mesh (`BuildFromTriangles`: exact closest-point distance +
+  ray-parity sign; O(grid × triangles), intended for offline/build-time use), and
+  exact sampled primitives (`sCreateSphere`, `sCreateBox`).
+- **Queries**: `Sample` (trilinear), `SampleGradient` (central differences,
+  normalised), `PushOut` (penetration correction + normal + depth) used by both
+  particle and FEM collision.
+- **Remaining work (not claimed)**: a full `Shape` subclass (broadphase/narrowphase
+  integration) and narrow-band/sparse storage for very large worlds.
+
+## Phase 5 — Articulations (`Jolt/Physics/Articulation/ArticulatedSystem`)
+
+- Tree of links (branching allowed) with fixed/revolute/prismatic/spherical joints;
+  bodies defined by mass, principal inertia diagonal, COM/anchor frames.
+- **Solver**: reduced-coordinate dynamics `M(q)q̈ + h(q,q̇) = τ`. `M` and `h` are
+  assembled from body Jacobians with recursive bias-acceleration propagation —
+  algebraically the CRBA mass matrix and RNEA bias term, computed via Jacobians
+  (chosen over Featherstone ABA for verifiability at small/medium tree sizes; the
+  dense Gaussian-elimination solve is O(n³), documented limitation for very large
+  trees). Joint limits (clamp + velocity zeroing), PD motors (with saturation),
+  viscous joint friction, external forces/torques mapped through Jacobians.
+- Verified: pendulum period & energy conservation, double-pendulum energy,
+  prismatic free-fall, motor tracking + limit clamping, spherical joint stability,
+  mass-matrix symmetry/positivity.
+
+## Phase 6 — GPU compute
+
+- Jolt already ships a backend-agnostic `ComputeSystem` (Vulkan / DirectX 12 /
+  Metal / WebGPU / CPU-compute) used by Hair. This cycle adds
+  `ParticleComputeBackend` (`Jolt/Physics/Particles/ParticleComputeBackend.h`):
+  an explicit backend selector (CPU/Vulkan/DX12/Metal/WebGPU/CUDA/HIP) with
+  **truthful fallback reporting** — CUDA/HIP are extension points that currently
+  fall back to the CPU reference backend with a reason string; GPU particle
+  kernels are **not yet dispatched** and no GPU acceleration is claimed.
+- CPU reference kernels (`ComputeDensitiesCPU`, DEM normal force) mirror the CPU
+  solver algorithms exactly for future CPU/GPU parity tests.
+- **Remaining work**: HLSL/SPIR-V particle kernels (density/force passes) behind
+  `ComputeSystem`, CUDA/HIP backends implementing the same interface, and
+  CPU/GPU benchmark comparison. The CPU path remains the reference/fallback.
+
+## Performance / benchmarks
+
+`PerformanceTest/AdvancedPhysicsBenchmark.cpp` (CMake target
+`AdvancedPhysicsBenchmark`, `TARGET_ADVANCED_BENCHMARK=ON`). Measured on this
+machine (Intel Xeon 2.60 GHz, 2 vCPU sandbox VM, Release build). Reproduce with:
+
+```
+cmake -S Build -B build -DCMAKE_BUILD_TYPE=Release -DTARGET_ADVANCED_BENCHMARK=ON \
+  -DTARGET_SAMPLES=OFF -DTARGET_VIEWER=OFF -DTARGET_HELLO_WORLD=OFF
+cmake --build build --target AdvancedPhysicsBenchmark && ./build/AdvancedPhysicsBenchmark
+```
+
+| Scenario | Result |
+|---|---|
+| SPH 8000 particles, sequential | 169.7 ms/step (30 steps @ 1/240 s, incl. 4 substeps) |
+| SPH 8000 particles, 4-thread JobSystem | 98.6 ms/step (≈1.7× on 2 vCPUs; hash lookups dominate) |
+| PBD cloth 32×32 (3906 constraints, 10 iters) | 0.71 ms/step |
+| FEM box 10×10×10 (1331 verts, 6000 tets) | 1.72 ms/step |
+| SDF sphere build (cell 0.04) | 9.0 ms, 7.1 MB grid |
+| SDF sample+gradient | 285 ns/query (200k queries) |
+| Articulation chain (30 links) | 0.24 ms/step |
+
+Performance notes / known costs: SPH neighbour search goes through a hash map
+per cell lookup (27 cell lookups/particle/pass); a sorted-cell or dense-grid
+layout would speed this up (future optimisation). PBD/FEM/articulation costs
+above are single-threaded reference numbers.
+
+## Verification
+
+- New tests: `UnitTests/Physics/AdvancedPhysicsTests.cpp` (suites ParticleTests,
+  FEMTests, SDFTests, ArticulationTests; branches: kernels, hashing vs brute
+  force, PBD chain/plane/SDF collision, SPH settling + momentum conservation,
+  DEM push-apart, lifecycle, multithreaded parity, FEM rest-state stress-free /
+  stretch stress / gravity+ground settling / pinning, SDF analytic+mesh sign &
+  push-out, pendulum period+energy, double pendulum, prismatic fall, motor+limits,
+  spherical stability, compute-backend fallback).
+- Full suite (Debug and Release): **800 test cases, all passing**
+  (1044650+ assertions), no regressions in pre-existing tests.
+- Builds: Debug and Release, warnings-as-errors clean for new code.
+
+## Files
+
+Created: `Jolt/Physics/Particles/ParticleSystem.{h,cpp}`,
+`Jolt/Physics/Particles/ParticleComputeBackend.{h,cpp}`,
+`Jolt/Physics/Deformable/FEMBody.{h,cpp}`,
+`Jolt/Physics/SDF/SignedDistanceField.{h,cpp}`,
+`Jolt/Physics/Articulation/ArticulatedSystem.{h,cpp}`,
+`UnitTests/Physics/AdvancedPhysicsTests.cpp`,
+`PerformanceTest/AdvancedPhysicsBenchmark.cpp`, this document.
+Modified: `Jolt/Jolt.cmake` (source list), `UnitTests/UnitTests.cmake`,
+`Build/CMakeLists.txt` (benchmark target).
+
+## Remaining work (prioritised)
+
+1. GPU particle kernels via existing `ComputeSystem` (+ CUDA/HIP backends) with
+   CPU/GPU parity tests and benchmarks (interface ready).
+2. `SDFShape` as a Jolt `Shape` (dispatch/broadphase integration) and optional
+   narrow-band SDF storage.
+3. Featherstone ABA (O(n)) articulation solver for large trees (API-compatible).
+4. FEM: corotational or XPBD-tet hybrid for stiffer materials; self-collision.
+5. Particle↔rigid-body two-way coupling helpers against `PhysicsSystem` bodies
+   (velocity-field hook exists; impulse exchange to be added).
+6. ObjectStream serialisation for new settings types (currently code-only APIs).

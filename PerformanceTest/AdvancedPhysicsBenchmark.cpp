@@ -1,0 +1,185 @@
+// Jolt Physics Library (https://github.com/CeoMatheusDev/JoltPhysics)
+// SPDX-License-Identifier: MIT
+//
+// Standalone benchmark for the advanced physics subsystems (particles PBD/SPH/DEM,
+// FEM, SDF, articulations). This is intentionally NOT part of the PerformanceTest
+// executable (which is scene/renderer based). Build with:
+//   cmake -DTARGET_ADVANCED_BENCHMARK=ON ... (see Build/CMakeLists.txt),
+// or manually against a Release Jolt library with matching compiler definitions.
+//
+// It prints wall-clock timings (mean per step) for fixed scenarios. Numbers are
+// machine-dependent; compare sequential vs parallel rows on the same machine.
+
+#include <Jolt/Jolt.h>
+#include <Jolt/RegisterTypes.h>
+#include <Jolt/Core/Factory.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Physics/Particles/ParticleSystem.h>
+#include <Jolt/Physics/Deformable/FEMBody.h>
+#include <Jolt/Physics/SDF/SignedDistanceField.h>
+#include <Jolt/Physics/Articulation/ArticulatedSystem.h>
+#include <cstdio>
+#include <chrono>
+#include <cmath>
+
+using namespace JPH;
+
+static double sNowMs()
+{
+	using namespace std::chrono;
+	return duration_cast<duration<double, std::milli>>(steady_clock::now().time_since_epoch()).count();
+}
+
+static void sBenchSPH(JobSystem *inJobs, const char *inLabel)
+{
+	ParticleSystem::Settings settings;
+	settings.mMode = EParticleMode::SPH;
+	settings.mSmoothingLength = 0.15f;
+	settings.mGasConstant = 100.0f;
+	settings.mViscosity = 0.05f;
+	settings.mDamping = 0.5f;
+	ParticleSystem system(settings);
+	// ~20^3 = 8000 particles in a block above a plane.
+	float spacing = 0.075f;
+	float mass = 0.5f;
+	for (int z = 0; z < 20; ++z)
+		for (int y = 0; y < 20; ++y)
+			for (int x = 0; x < 20; ++x)
+				system.AddParticle(Vec3(spacing * x, 0.5f + spacing * y, spacing * z), Vec3::sZero(), mass, 0.04f);
+	ParticleSystem::PlaneCollider ground;
+	ground.mNormal = Vec3::sAxisY();
+	ground.mOffset = 0.0f;
+	ground.mFriction = 0.4f;
+	system.AddPlaneCollider(ground);
+	const int numSteps = 30;
+	double t0 = sNowMs();
+	for (int s = 0; s < numSteps; ++s)
+		system.Step(1.0f / 240.0f, inJobs);
+	double t1 = sNowMs();
+	printf("SPH %s: %u particles, %.3f ms/step (KE=%.3f, avgRho=%.1f)\n", inLabel, system.GetNumParticles(), (t1 - t0) / numSteps, system.GetKineticEnergy(), system.GetAverageDensity());
+}
+
+static void sBenchPBD()
+{
+	ParticleSystem::Settings settings;
+	settings.mMode = EParticleMode::PBD;
+	settings.mNumIterations = 10;
+	settings.mDamping = 0.1f;
+	ParticleSystem system(settings);
+	const int nx = 32, nz = 32;
+	for (int z = 0; z < nz; ++z)
+		for (int x = 0; x < nx; ++x)
+		{
+			float invMass = (z == 0) ? 0.0f : 1.0f;
+			uint idx = system.AddParticle(Vec3(0.1f * x, 2.0f, 0.1f * z), Vec3::sZero(), invMass > 0 ? 1.0f : 0.0f, 0.03f);
+			(void)idx;
+		}
+	auto id = [nx](int x, int z) -> uint { return uint(x + nx * z); };
+	for (int z = 0; z < nz; ++z)
+		for (int x = 0; x < nx; ++x)
+		{
+			if (x + 1 < nx)
+				system.AddDistanceConstraint(id(x, z), id(x + 1, z), 0.1f);
+			if (z + 1 < nz)
+				system.AddDistanceConstraint(id(x, z), id(x, z + 1), 0.1f);
+			if (x + 1 < nx && z + 1 < nz)
+			{
+				system.AddDistanceConstraint(id(x, z), id(x + 1, z + 1), 0.14142136f);
+				system.AddDistanceConstraint(id(x + 1, z), id(x, z + 1), 0.14142136f);
+			}
+		}
+	const int numSteps = 120;
+	double t0 = sNowMs();
+	for (int s = 0; s < numSteps; ++s)
+		system.Step(1.0f / 60.0f);
+	double t1 = sNowMs();
+	printf("PBD cloth %dx%d: %.3f ms/step (constraints=%zu)\n", nx, nz, (t1 - t0) / numSteps, system.GetDistanceConstraints().size());
+}
+
+static void sBenchFEM()
+{
+	FEMBody::Settings settings;
+	settings.mYoungsModulus = 2e4f;
+	settings.mNumSubsteps = 8;
+	settings.mGroundY = 0.0f;
+	FEMBody body(settings);
+	body.CreateBoxGrid(Vec3(-0.75f, 0.1f, -0.75f), Vec3(0.75f, 1.6f, 0.75f), 10, 10, 10);
+	const int numSteps = 60;
+	double t0 = sNowMs();
+	for (int s = 0; s < numSteps; ++s)
+		body.Step(1.0f / 240.0f);
+	double t1 = sNowMs();
+	printf("FEM box 10x10x10: %u verts, %u tets, %.3f ms/step\n", body.GetNumVertices(), body.GetNumTets(), (t1 - t0) / numSteps);
+}
+
+static void sBenchSDF()
+{
+	double t0 = sNowMs();
+	Ref<SignedDistanceField> sdf = SignedDistanceField::sCreateSphere(2.0f, 0.04f, 0.4f);
+	double t1 = sNowMs();
+	if (!sdf)
+	{
+		printf("SDF build failed\n");
+		return;
+	}
+	// 200k sample+gradient queries.
+	Vec3 acc = Vec3::sZero();
+	for (int i = 0; i < 200000; ++i)
+	{
+		Vec3 p(0.001f * (i % 4000) - 2.0f, 0.001f * ((i / 7) % 4000) - 2.0f, 0.001f * ((i / 13) % 4000) - 2.0f);
+		acc += sdf->SampleGradient(p) * sdf->Sample(p);
+	}
+	double t2 = sNowMs();
+	printf("SDF sphere: build %.2f ms (%zu bytes), 200k sample+gradient %.3f ms (%.0f ns/query, sink=%.3f)\n", t1 - t0, sdf->GetMemoryBytes(), t2 - t1, (t2 - t1) * 1e6 / 200000.0, acc.Length());
+}
+
+static void sBenchArticulation()
+{
+	ArticulatedSystem system;
+	ArticulatedLink base;
+	base.mMass = 0.0f; base.mParent = -1; base.mJointType = EArticulationJointType::Fixed;
+	system.AddLink(base);
+	const int numLinks = 30;
+	for (int i = 0; i < numLinks; ++i)
+	{
+		ArticulatedLink link;
+		link.mMass = 1.0f;
+		link.mInertiaDiagonal = Vec3(0.01f, 0.01f, 0.01f);
+		link.mParent = i;
+		link.mJointType = EArticulationJointType::Revolute;
+		link.mAxis = Vec3::sAxisZ();
+		link.mParentAnchor = Vec3(0, -0.5f, 0); // in parent frame (base frame for i=0 is identity at origin; subsequent links hang below)
+		if (i == 0)
+			link.mParentAnchor = Vec3::sZero();
+		link.mChildAnchor = Vec3(0, 0.5f, 0);
+		if (i == 0)
+			link.mChildAnchor = Vec3(0, 1, 0);
+		system.AddLink(link);
+		system.SetPosition(system.GetNumDOFs() - 1, 0.1f * float(i + 1));
+	}
+	const int numSteps = 1000;
+	double t0 = sNowMs();
+	for (int s = 0; s < numSteps; ++s)
+		system.Step(1.0f / 480.0f);
+	double t1 = sNowMs();
+	printf("Articulation chain %d links: %.4f ms/step (KE=%.3f)\n", numLinks, (t1 - t0) / numSteps, system.GetKineticEnergy());
+}
+
+int main()
+{
+	RegisterDefaultAllocator();
+	Factory::sInstance = new Factory();
+	RegisterTypes();
+	printf("Advanced physics benchmark (see Docs/Development/PhysicsExpansion.md)\n");
+	sBenchSPH(nullptr, "sequential");
+	JobSystemThreadPool pool;
+	pool.Init(1024, 8, 4); // (maxJobs, maxBarriers, threads)
+	sBenchSPH(&pool, "4 threads   ");
+	sBenchPBD();
+	sBenchFEM();
+	sBenchSDF();
+	sBenchArticulation();
+	UnregisterTypes();
+	delete Factory::sInstance;
+	return 0;
+}

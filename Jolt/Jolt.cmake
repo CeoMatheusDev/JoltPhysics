@@ -366,6 +366,16 @@ set(JOLT_PHYSICS_SRC_FILES
 	${JOLT_PHYSICS_ROOT}/Physics/Constraints/SwingTwistConstraint.h
 	${JOLT_PHYSICS_ROOT}/Physics/Constraints/TwoBodyConstraint.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/Constraints/TwoBodyConstraint.h
+	${JOLT_PHYSICS_ROOT}/Physics/Articulation/ArticulatedSystem.cpp
+	${JOLT_PHYSICS_ROOT}/Physics/Articulation/ArticulatedSystem.h
+	${JOLT_PHYSICS_ROOT}/Physics/Deformable/FEMBody.cpp
+	${JOLT_PHYSICS_ROOT}/Physics/Deformable/FEMBody.h
+	${JOLT_PHYSICS_ROOT}/Physics/Particles/ParticleComputeBackend.cpp
+	${JOLT_PHYSICS_ROOT}/Physics/Particles/ParticleComputeBackend.h
+	${JOLT_PHYSICS_ROOT}/Physics/Particles/ParticleSystem.cpp
+	${JOLT_PHYSICS_ROOT}/Physics/Particles/ParticleSystem.h
+	${JOLT_PHYSICS_ROOT}/Physics/SDF/SignedDistanceField.cpp
+	${JOLT_PHYSICS_ROOT}/Physics/SDF/SignedDistanceField.h
 	${JOLT_PHYSICS_ROOT}/Physics/DeterminismLog.cpp
 	${JOLT_PHYSICS_ROOT}/Physics/DeterminismLog.h
 	${JOLT_PHYSICS_ROOT}/Physics/EActivation.h

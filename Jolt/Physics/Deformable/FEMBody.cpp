@@ -1,0 +1,326 @@
+// Jolt Physics Library (https://github.com/CeoMatheusDev/JoltPhysics)
+// SPDX-License-Identifier: MIT
+
+#include <Jolt/Jolt.h>
+#include <Jolt/Physics/Deformable/FEMBody.h>
+#include <Jolt/Physics/SDF/SignedDistanceField.h>
+#include <cmath>
+
+JPH_NAMESPACE_BEGIN
+
+namespace
+{
+	// Build a Mat44 whose columns are the three edge vectors (upper 3x3).
+	inline Mat44 sEdgeMatrix(Vec3Arg inCol0, Vec3Arg inCol1, Vec3Arg inCol2)
+	{
+		return Mat44(Vec4(inCol0, 0.0f), Vec4(inCol1, 0.0f), Vec4(inCol2, 0.0f), Vec4(0, 0, 0, 1));
+	}
+
+	inline void sLameParameters(float inE, float inNu, float &outMu, float &outLambda)
+	{
+		float nu = Clamp(inNu, -0.9f, 0.499f);
+		outMu = inE / (2.0f * (1.0f + nu));
+		outLambda = inE * nu / ((1.0f + nu) * (1.0f - 2.0f * nu));
+	}
+}
+
+uint FEMBody::SetMesh(const Array<Vec3> &inVertices, const Array<uint32> &inTetIndices)
+{
+	mPositions = inVertices;
+	mVelocities.resize(inVertices.size(), Vec3::sZero());
+	mForces.resize(inVertices.size(), Vec3::sZero());
+	mInvMass.resize(inVertices.size(), 0.0f);
+	mPins.resize(inVertices.size(), Pin());
+	mTets.clear();
+
+	float mu = 0.0f, lambda = 0.0f;
+	sLameParameters(mSettings.mYoungsModulus, mSettings.mPoissonRatio, mu, lambda);
+
+	uint numTets = uint(inTetIndices.size() / 4);
+	Array<float> lumpedMass(inVertices.size(), 0.0f);
+	for (uint t = 0; t < numTets; ++t)
+	{
+		uint32 i0 = inTetIndices[4 * t], i1 = inTetIndices[4 * t + 1], i2 = inTetIndices[4 * t + 2], i3 = inTetIndices[4 * t + 3];
+		if (i0 >= inVertices.size() || i1 >= inVertices.size() || i2 >= inVertices.size() || i3 >= inVertices.size())
+			continue;
+		Vec3 x0 = inVertices[i0];
+		Vec3 dm0 = inVertices[i1] - x0, dm1 = inVertices[i2] - x0, dm2 = inVertices[i3] - x0;
+		Mat44 dm = sEdgeMatrix(dm0, dm1, dm2);
+		float det = dm.GetDeterminant3x3();
+		if (std::fabs(det) < 1e-12f)
+			continue;
+		Mat44 dmInv = dm.Inversed3x3();
+		Tet tet;
+		tet.mIndices[0] = i0; tet.mIndices[1] = i1; tet.mIndices[2] = i2; tet.mIndices[3] = i3;
+		tet.mDmInv = dmInv;
+		tet.mVolume = std::fabs(det) / 6.0f;
+		tet.mMu = mu; tet.mLambda = lambda;
+		mTets.push_back(tet);
+		// Lumped mass: quarter of each tet's mass to each vertex.
+		float tetMass = tet.mVolume * mSettings.mDensity;
+		lumpedMass[i0] += 0.25f * tetMass;
+		lumpedMass[i1] += 0.25f * tetMass;
+		lumpedMass[i2] += 0.25f * tetMass;
+		lumpedMass[i3] += 0.25f * tetMass;
+	}
+	for (uint i = 0; i < inVertices.size(); ++i)
+		mInvMass[i] = lumpedMass[i] > 0.0f ? 1.0f / lumpedMass[i] : 0.0f;
+	return uint(mTets.size());
+}
+
+bool FEMBody::CreateBoxGrid(Vec3Arg inMin, Vec3Arg inMax, uint inNumCellsX, uint inNumCellsY, uint inNumCellsZ)
+{
+	uint nx = inNumCellsX, ny = inNumCellsY, nz = inNumCellsZ;
+	if (nx == 0 || ny == 0 || nz == 0)
+		return false;
+	Vec3 size = inMax - inMin;
+	auto vidx = [nx, ny](uint x, uint y, uint z) -> uint32 { return uint32(x + (nx + 1) * (y + (ny + 1) * z)); };
+	Array<Vec3> verts;
+	verts.reserve((nx + 1) * (ny + 1) * (nz + 1));
+	for (uint z = 0; z <= nz; ++z)
+		for (uint y = 0; y <= ny; ++y)
+			for (uint x = 0; x <= nx; ++x)
+			{
+				Vec3 p(inMin.GetX() + size.GetX() * float(x) / float(nx),
+					inMin.GetY() + size.GetY() * float(y) / float(ny),
+					inMin.GetZ() + size.GetZ() * float(z) / float(nz));
+				verts.push_back(p);
+			}
+	Array<uint32> tets;
+	// 6-tet decomposition of each cube around the main diagonal.
+	for (uint z = 0; z < nz; ++z)
+		for (uint y = 0; y < ny; ++y)
+			for (uint x = 0; x < nx; ++x)
+			{
+				uint32 c[8];
+				c[0] = vidx(x, y, z);         c[1] = vidx(x + 1, y, z);
+				c[2] = vidx(x, y + 1, z);     c[3] = vidx(x + 1, y + 1, z);
+				c[4] = vidx(x, y, z + 1);     c[5] = vidx(x + 1, y, z + 1);
+				c[6] = vidx(x, y + 1, z + 1); c[7] = vidx(x + 1, y + 1, z + 1);
+				const uint32 cubeTets[6][4] = {
+					{ c[0], c[1], c[3], c[7] },
+					{ c[0], c[3], c[2], c[7] },
+					{ c[0], c[2], c[6], c[7] },
+					{ c[0], c[6], c[4], c[7] },
+					{ c[0], c[4], c[5], c[7] },
+					{ c[0], c[5], c[1], c[7] },
+				};
+				for (auto &ct : cubeTets)
+					for (int k = 0; k < 4; ++k)
+						tets.push_back(ct[k]);
+			}
+	uint accepted = SetMesh(verts, tets);
+	return accepted > 0;
+}
+
+void FEMBody::PinVertex(uint inIndex, Vec3Arg inTargetPosition)
+{
+	if (inIndex >= mPins.size())
+		return;
+	mPins[inIndex].mPinned = true;
+	mPins[inIndex].mTarget = inTargetPosition;
+}
+
+void FEMBody::UnpinVertex(uint inIndex)
+{
+	if (inIndex < mPins.size())
+		mPins[inIndex].mPinned = false;
+}
+
+void FEMBody::SetPinTarget(uint inIndex, Vec3Arg inTargetPosition)
+{
+	if (inIndex < mPins.size() && mPins[inIndex].mPinned)
+		mPins[inIndex].mTarget = inTargetPosition;
+}
+
+void FEMBody::AddForce(uint inIndex, Vec3Arg inForce)
+{
+	if (inIndex < mForces.size())
+		mForces[inIndex] += inForce;
+}
+
+Mat44 FEMBody::ComputeDeformationGradient(uint inTetIndex) const
+{
+	const Tet &tet = mTets[inTetIndex];
+	Vec3 x0 = mPositions[tet.mIndices[0]];
+	Vec3 ds0 = mPositions[tet.mIndices[1]] - x0;
+	Vec3 ds1 = mPositions[tet.mIndices[2]] - x0;
+	Vec3 ds2 = mPositions[tet.mIndices[3]] - x0;
+	Mat44 ds = sEdgeMatrix(ds0, ds1, ds2);
+	return ds.Multiply3x3(tet.mDmInv);
+}
+
+Mat44 FEMBody::ComputeStress(uint inTetIndex) const
+{
+	const Tet &tet = mTets[inTetIndex];
+	Mat44 F = ComputeDeformationGradient(inTetIndex);
+	float J = F.GetDeterminant3x3();
+	Mat44 FinvT = F.Inversed3x3().Transposed3x3();
+	// Inversion safeguard: when an element is inverted or nearly degenerate (e.g. during
+	// ground impact) F^{-T} explodes and explicit integration diverges. Clamp its column
+	// norms and the ln(J) term - a standard practical regularisation that keeps the
+	// simulation bounded while elements recover; it does not affect well-posed states (J~1).
+	if (J < 0.05f)
+	{
+		for (int c = 0; c < 3; ++c)
+		{
+			Vec3 col = FinvT.GetColumn3(c);
+			float len = col.Length();
+			if (len > 20.0f)
+			{
+				Vec3 clamped = col * (20.0f / len);
+				if (c == 0) FinvT.SetColumn3(0, clamped);
+				else if (c == 1) FinvT.SetColumn3(1, clamped);
+				else FinvT.SetColumn3(2, clamped);
+			}
+		}
+	}
+	float lnJ = J > 0.05f ? std::log(J) : std::log(0.05f);
+	Mat44 I = Mat44::sIdentity();
+	// P = mu (F - F^{-T}) + lambda ln(J) F^{-T}
+	Mat44 P = (F - FinvT) * tet.mMu + FinvT * (tet.mLambda * lnJ);
+	(void)I;
+	return P;
+}
+
+Mat44 FEMBody::ComputeStrain(uint inTetIndex) const
+{
+	Mat44 F = ComputeDeformationGradient(inTetIndex);
+	Mat44 FtF = F.Transposed3x3().Multiply3x3(F);
+	Mat44 I = Mat44::sIdentity();
+	return (FtF - I) * 0.5f;
+}
+
+float FEMBody::GetKineticEnergy() const
+{
+	float ke = 0.0f;
+	for (uint i = 0; i < mPositions.size(); ++i)
+	{
+		if (mInvMass[i] <= 0.0f)
+			continue;
+		ke += 0.5f * (1.0f / mInvMass[i]) * mVelocities[i].LengthSq();
+	}
+	return ke;
+}
+
+float FEMBody::GetElasticEnergy() const
+{
+	// Neo-Hookean energy density: mu/2 (tr(F^T F) - 3) - mu ln J + lambda/2 (ln J)^2
+	float energy = 0.0f;
+	for (uint t = 0; t < mTets.size(); ++t)
+	{
+		const Tet &tet = mTets[t];
+		Mat44 F = ComputeDeformationGradient(t);
+		float J = F.GetDeterminant3x3();
+		if (J <= 1e-12f)
+			continue;
+		auto col = [&](int c) -> Vec3 { return F.GetColumn3(c); };
+		float trFtF = col(0).LengthSq() + col(1).LengthSq() + col(2).LengthSq();
+		float lnJ = std::log(J);
+		float density = 0.5f * tet.mMu * (trFtF - 3.0f) - tet.mMu * lnJ + 0.5f * tet.mLambda * lnJ * lnJ;
+		energy += tet.mVolume * density;
+	}
+	return energy;
+}
+
+void FEMBody::AssembleForces(Array<Vec3> &outForces) const
+{
+	outForces.resize(mPositions.size(), Vec3::sZero());
+	for (uint t = 0; t < mTets.size(); ++t)
+	{
+		const Tet &tet = mTets[t];
+		Mat44 P = ComputeStress(t);
+		// Nodal forces: f_a = -V * P * grad(phi_a), grad(phi_{1..3}) are the rows of DmInv,
+		// i.e. columns of DmInv^T. f_0 = -(f_1+f_2+f_3) since the shape gradients sum to zero.
+		Mat44 H = P.Multiply3x3(tet.mDmInv.Transposed3x3()) * tet.mVolume;
+		Vec3 f1 = -H.GetColumn3(0), f2 = -H.GetColumn3(1), f3 = -H.GetColumn3(2);
+		outForces[tet.mIndices[1]] += f1;
+		outForces[tet.mIndices[2]] += f2;
+		outForces[tet.mIndices[3]] += f3;
+		outForces[tet.mIndices[0]] -= (f1 + f2 + f3); // sum of nodal forces must vanish (translation invariance)
+	}
+}
+
+void FEMBody::Substep(float inDt)
+{
+	if (mPositions.empty() || mTets.empty())
+		return;
+	Array<Vec3> elasticForces;
+	AssembleForces(elasticForces);
+	float damp = std::exp(-mSettings.mRayleighDamping * inDt);
+	for (uint i = 0; i < mPositions.size(); ++i)
+	{
+		if (mPins[i].mPinned)
+		{
+			// Kinematic pin: move directly toward target, zero velocity.
+			mPositions[i] = mPins[i].mTarget;
+			mVelocities[i] = Vec3::sZero();
+			continue;
+		}
+		if (mInvMass[i] <= 0.0f)
+			continue;
+		Vec3 force = elasticForces[i] + mForces[i];
+		Vec3 v = mVelocities[i];
+		// Gravity as body force: F = m g
+		force += mSettings.mGravity / mInvMass[i];
+		v += (force * mInvMass[i]) * inDt;
+		v *= damp;
+		// Safety velocity clamp: prevents a single bad element state from producing NaN/Inf
+		// positions in one substep (does not trigger in well-posed simulations).
+		float speed = v.Length();
+		if (speed > 100.0f)
+			v *= (100.0f / speed);
+		mVelocities[i] = v;
+		mPositions[i] += v * inDt;
+	}
+	// Collision: ground plane + optional SDF (position projection + friction).
+	for (uint i = 0; i < mPositions.size(); ++i)
+	{
+		if (mPins[i].mPinned || mInvMass[i] <= 0.0f)
+			continue;
+		Vec3 p = mPositions[i];
+		Vec3 v = mVelocities[i];
+		if (mSettings.mGroundY > -FLT_MAX * 0.5f && p.GetY() < mSettings.mGroundY)
+		{
+			p.SetY(mSettings.mGroundY);
+			if (v.GetY() < 0.0f)
+				v.SetY(0.0f);
+			Vec3 vt(v.GetX(), 0.0f, v.GetZ());
+			vt *= (1.0f - mSettings.mGroundFriction);
+			v.SetX(vt.GetX()); v.SetZ(vt.GetZ());
+			// Contact damping: dissipates the elastic rebound jitter that explicit
+			// FEM otherwise sustains at a rigid ground contact.
+			v *= (1.0f - 0.5f * mSettings.mGroundFriction);
+		}
+		if (mSDF)
+		{
+			Vec3 corrected, normal;
+			float depth = 0.0f;
+			if (mSDF->PushOut(p, 0.0f, corrected, normal, depth))
+			{
+				p = corrected;
+				float vn = v.Dot(normal);
+				if (vn < 0.0f)
+					v -= normal * vn;
+			}
+		}
+		mPositions[i] = p;
+		mVelocities[i] = v;
+	}
+	// Clear external forces after consuming them in this substep (first substep only semantics:
+	// forces are re-applied each substep if caller adds them per Step; clear here to avoid accumulation).
+	for (auto &f : mForces)
+		f = Vec3::sZero();
+}
+
+void FEMBody::Step(float inDeltaTime)
+{
+	if (inDeltaTime <= 0.0f || mTets.empty())
+		return;
+	uint substeps = std::max(mSettings.mNumSubsteps, 1u);
+	float h = inDeltaTime / float(substeps);
+	for (uint s = 0; s < substeps; ++s)
+		Substep(h);
+}
+
+JPH_NAMESPACE_END

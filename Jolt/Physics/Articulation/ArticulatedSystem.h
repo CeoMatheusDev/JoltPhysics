@@ -1,0 +1,156 @@
+// Jolt Physics Library (https://github.com/CeoMatheusDev/JoltPhysics)
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <Jolt/Core/Array.h>
+#include <Jolt/Core/NonCopyable.h>
+#include <Jolt/Math/Vec3.h>
+#include <Jolt/Math/Mat44.h>
+#include <Jolt/Math/Quat.h>
+
+JPH_NAMESPACE_BEGIN
+
+/// Joint type for an articulated body link.
+enum class EArticulationJointType
+{
+	Fixed,		///< 0 DOF, rigidly welded to parent
+	Revolute,	///< 1 DOF rotation about mAxis
+	Prismatic,	///< 1 DOF translation along mAxis
+	Spherical,	///< 3 DOF (three revolute sub-axes X, Y, Z in the joint frame)
+};
+
+/// Definition of one link (body) of an articulation tree. Link 0 is the
+/// fixed base; every other link has exactly one parent joint, which yields
+/// a tree (branching allowed).
+struct ArticulatedLink
+{
+	float				mMass = 1.0f;								///< kg (ignored for the fixed base)
+	Vec3				mInertiaDiagonal = Vec3(1, 1, 1);			///< Principal moments of inertia about the COM (link frame)
+	Vec3				mCenterOfMass = Vec3::sZero();			///< COM offset in link frame (joint frame of this link)
+	int					mParent = -1;							///< Parent link index (-1 for base)
+	EArticulationJointType mJointType = EArticulationJointType::Fixed;
+	Vec3				mAxis = Vec3::sAxisX();					///< Joint axis in the joint frame (revolute/prismatic)
+	Vec3				mParentAnchor = Vec3::sZero();			///< Joint origin expressed in the parent link frame
+	Vec3				mChildAnchor = Vec3::sZero();				///< Joint origin expressed in this link frame
+	float				mMinAngle = -FLT_MAX, mMaxAngle = FLT_MAX;///< Joint limits (revolute: rad, prismatic: m; spherical: per-axis, X/Y/Z)
+	bool				mHasLimits = false;
+	Vec3				mGravityBiasScale = Vec3(1, 1, 1);		///< Reserved (per-axis gravity scaling, currently unused by solver)
+};
+
+/// Per-DOF drive (motor) configuration.
+struct ArticulationMotor
+{
+	bool				mEnabled = false;
+	float				mTarget = 0.0f;				///< Target position (rad or m)
+	float				mStiffness = 0.0f;			///< kp (N m / rad or N / m)
+	float				mDamping = 0.0f;			///< kd
+	float				mMaxForce = FLT_MAX;		///< Torque/force saturation
+	float				mFriction = 0.0f;			///< Viscous joint friction coefficient
+};
+
+/// Reduced-coordinate articulation system.
+///
+/// Dynamics are formulated in joint coordinates q (one coordinate per joint
+/// DOF):  M(q) qdd + h(q, qd) = tau,  where M is the joint-space mass matrix
+/// obtained from body Jacobians (M = sum J^T I_body J, algebraically identical
+/// to the mass matrix built by the Composite Rigid Body Algorithm), h contains
+/// Coriolis/centrifugal and gravity terms obtained by recursive bias
+/// acceleration propagation (equivalent to RNEA with qdd = 0), and tau holds
+/// motor, friction and external generalized forces. The dense system is
+/// solved by Gaussian elimination - appropriate for the small-to-medium
+/// trees (robot arms, ragdoll-like chains, mechanisms) this system targets.
+/// For very large trees an O(n) Featherstone ABA would be preferable; the
+/// public API is unchanged by such a future solver swap.
+///
+/// This is a true reduced-coordinate system: constraints between parent and
+/// child are eliminated by construction rather than solved iteratively.
+class JPH_EXPORT ArticulatedSystem : public NonCopyable
+{
+public:
+	JPH_OVERRIDE_NEW_DELETE
+
+						ArticulatedSystem() = default;
+
+	/// Gravity used by the solver (m/s^2).
+	void				SetGravity(Vec3Arg inGravity) { mGravity = inGravity; }
+	Vec3				GetGravity() const { return mGravity; }
+
+	/// Add a link. Links must be added parent-before-child. The first link
+	/// (index 0) is the fixed base and must have mParent = -1.
+	/// Returns the link index.
+	uint				AddLink(const ArticulatedLink &inLink);
+
+	uint				GetNumLinks() const { return uint(mLinks.size()); }
+	uint				GetNumDOFs() const { return mNumDOFs; }
+	const ArticulatedLink & GetLink(uint inIndex) const { return mLinks[inIndex]; }
+
+	/// Generalized coordinates.
+	const Array<float> & GetPositions() const { return mQ; }
+	const Array<float> & GetVelocities() const { return mQd; }
+	void				SetPosition(uint inDOF, float inValue);
+	void				SetVelocity(uint inDOF, float inValue);
+	float				GetPosition(uint inDOF) const { return mQ[inDOF]; }
+	float				GetVelocity(uint inDOF) const { return mQd[inDOF]; }
+
+	/// First DOF index of a link's joint (-1 if fixed/base).
+	int					GetLinkDOFStart(uint inLink) const;
+
+	/// Configure the motor of a DOF.
+	void				SetMotor(uint inDOF, const ArticulationMotor &inMotor);
+	ArticulationMotor &	GetMotor(uint inDOF) { return mMotors[inDOF]; }
+
+	/// Add a generalized force (torque/force per DOF), consumed by next Step.
+	void				AddGeneralizedForce(uint inDOF, float inForce);
+	/// Add an external world force at a world point on a link (mapped through the Jacobian).
+	void				AddExternalForce(uint inLink, Vec3Arg inWorldPoint, Vec3Arg inForce);
+	/// Add an external world torque about a link COM.
+	void				AddExternalTorque(uint inLink, Vec3Arg inTorque);
+
+	/// World transform (link frame) of a link, refreshed by FK in Step / UpdateKinematics.
+	Mat44				GetLinkWorldTransform(uint inLink) const;
+	Vec3				GetLinkCenterOfMassPosition(uint inLink) const;
+
+	/// Run forward kinematics (refreshes cached world transforms/angular velocities).
+	void				UpdateKinematics();
+
+	/// Advance the articulation by inDeltaTime (semi-implicit Euler in joint space).
+	void				Step(float inDeltaTime);
+
+	/// Total kinetic energy of all links.
+	float				GetKineticEnergy() const;
+	/// Joint-space mass matrix (row-major n x n, n = GetNumDOFs()); returned for testing/debugging.
+	void				ComputeMassMatrix(Array<float> &outMatrix) const;
+
+private:
+	struct DOFInfo
+	{
+		uint			mLink = 0;				///< Link this DOF moves
+		uint			mJointDOFIndex = 0;		///< 0/1/2 sub-axis within the joint
+		bool			mIsPrismatic = false;
+		Vec3			mLocalAxis = Vec3::sAxisX();
+	};
+
+	struct LinkState
+	{
+		Mat44			mWorld = Mat44::sIdentity();	///< Link frame in world
+		Vec3			mAngularVelocity = Vec3::sZero();
+		Vec3			mJointPointWorld = Vec3::sZero();
+	};
+
+	void				ForwardKinematics(bool inComputeBias);
+	uint				DescendantOrSelf(uint inLink, uint inAncestor) const;
+
+	Vec3				mGravity = Vec3(0, -9.81f, 0);
+	Array<ArticulatedLink> mLinks;
+	Array<DOFInfo>		mDOFs;
+	Array<int>			mLinkDOFStart;		///< Per link, -1 when fixed/base
+	Array<float>		mQ, mQd;
+	Array<ArticulationMotor> mMotors;
+	Array<float>		mGeneralizedForces;
+	Array<LinkState>	mStates;
+	uint				mNumDOFs = 0;
+	uint				mNumLinks = 0;
+};
+
+JPH_NAMESPACE_END
