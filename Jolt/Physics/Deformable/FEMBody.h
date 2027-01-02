@@ -174,6 +174,9 @@ public:
 	/// while every vertex has moved less than thickness/16 since the last
 	/// pass, bounding any missed penetration to < thickness/8).
 	uint64				GetSelfCollisionResolutionCount() const { return mSelfCollisionResolutionCount; }
+	/// Total polar-decomposition Newton iterations performed by
+	/// corotational stress evaluations (Phase 5.1 warm-start diagnostic).
+	uint64				GetPolarIterationCount() const { return mPolarIterationCount; }
 	/// Current total signed volume of the mesh (sum of tet volumes; diagnostic).
 	float				GetCurrentVolume() const;
 
@@ -206,6 +209,7 @@ private:
 	/// within a substep so those projections cannot leave vertices inside
 	/// the ground/SDF (Phase 4.4 ordering fix).
 	void				ApplyGroundAndSDFCollisions();
+	void				EnsureWarmRotCache() const;
 	void				CollideNodesWithBodies(float inDt);
 	void				RecoverInvertedElements();
 	/// One XPBD Gauss-Seidel pass over tet-volume constraints (see Settings).
@@ -250,7 +254,13 @@ private:
 	uint					mLastInvertedCount = 0;
 	uint					mLastBodyContactCount = 0;
 	uint					mLastSelfCollisionCount = 0;
-	Array<Array<Vec3>>		mAssemblyBuffers;			///< Per-chunk force buffers for parallel assembly
+	Array<Array<Vec3>>		mAssemblyBuffers;
+	// Warm-start cache for corotational polar decomposition (Phase 5.1):
+	// previous converged rotation per tet (9 floats, column-major).
+	// Derived state, never serialized; invalidated when untracked.
+	mutable Array<float>	mWarmRot;
+	mutable Array<uint8>	mWarmRotValid;
+	mutable uint64			mPolarIterationCount = 0;			///< Per-chunk force buffers for parallel assembly
 	Array<Vec3>				mElasticForcesScratch;	///< Reused elastic-force buffer (explicitly zeroed per assembly)
 	Array<Vec3>				mProjectionDelta;			///< Scratch positional corrections (XPBD / self-collision)
 	Array<uint64>			mAdjacentPairs;			///< Sorted (min<<32|max) vertex pairs sharing a tet

@@ -96,6 +96,7 @@ uint FEMBody::SetMesh(const Array<Vec3> &inVertices, const Array<uint32> &inTetI
 	mInvMass.resize(inVertices.size(), 0.0f);
 	mPins.resize(inVertices.size(), Pin());
 	mTets.clear();
+	mWarmRotValid.clear(); // tet indices remapped: warm rotations no longer aligned
 	mAdjacencyDirty = true; // self-collision adjacency rebuilt lazily
 
 	float mu = 0.0f, lambda = 0.0f;
@@ -299,7 +300,7 @@ namespace
 	/// Polar decomposition F = R·U (R orthogonal, U symmetric stretch) via
 	/// Higham's scaled Newton iteration. Returns false for singular/
 	/// non-finite F or non-convergence (callers fall back to Neo-Hookean).
-	bool sPolarDecomposition(const Mat44 &inF, Mat44 &outR, Mat44 &outU)
+	bool sPolarDecomposition(const Mat44 &inF, const float *inWarmR, Mat44 &outR, Mat44 &outU, uint64 *ioIterationCount)
 	{
 		float F[9];
 		sMat44To9(inF, F);
@@ -316,13 +317,88 @@ namespace
 		const float nFinvT = sFrob3(FinvT);
 		if (!(nF > 0.0f) || !(nFinvT > 0.0f) || !std::isfinite(nF) || !std::isfinite(nFinvT))
 			return false;
-		// Positive scaling does not change the polar factor.
+		// Seed X0 for the scaled Newton iteration. Any seed of the form
+		// gamma * F * S with S symmetric positive-definite has polar
+		// factor exactly R(F) (right-multiplication by an SPD matrix does
+		// not change the polar factor), and the iteration limit depends
+		// only on the seed's singular vectors - but the iteration *count*
+		// depends on its singular values. Cold start (S = I) carries F's
+		// full singular-value spread. Warm start (Phase 5.1) uses the
+		// previous tet rotation R_prev: S = sym(R_prev^T F)^-1 whitens the
+		// seed towards orthogonality (S ~ U^-1 when R_prev ~ R(F)), so the
+		// iteration typically converges in 1-3 steps. A poor R_prev only
+		// costs iterations, never correctness: the limit is R(F) for any
+		// SPD S, the same orthogonality validation applies, and a
+		// non-SPD estimate falls back to the cold seed.
 		float X[9];
-		const float scale = 1.0f / std::sqrt(nF * nFinvT);
-		for (int i = 0; i < 9; ++i)
-			X[i] = F[i] * scale;
+		bool seeded = false;
+		if (inWarmR != nullptr)
+		{
+			// G = R_prev^T F, S_hat = sym(G)
+			float Rt[9], G[9], Shat[9];
+			for (int r = 0; r < 3; ++r)
+				for (int c = 0; c < 3; ++c)
+					Rt[r + 3 * c] = inWarmR[c + 3 * r];
+			sMul3(Rt, F, G);
+			if (sFinite9(G))
+			{
+				for (int r = 0; r < 3; ++r)
+					for (int c = 0; c < 3; ++c)
+						Shat[r + 3 * c] = 0.5f * (G[r + 3 * c] + G[c + 3 * r]);
+				const float detS = sDet3(Shat);
+				// Sylvester criterion for symmetric positive-definiteness.
+				if (std::isfinite(detS) && Shat[0] > 0.0f
+					&& Shat[0] * Shat[4] - Shat[3] * Shat[3] > 0.0f && detS > 0.0f)
+				{
+					float SinvT[9], Sinv[9], Xraw[9];
+					sInvTranspose3(Shat, detS, SinvT);
+					for (int r = 0; r < 3; ++r)
+						for (int c = 0; c < 3; ++c)
+							Sinv[r + 3 * c] = SinvT[c + 3 * r];
+					sMul3(F, Sinv, Xraw);
+					if (sFinite9(Xraw))
+					{
+						// Use the seed unscaled when it is already
+						// near-orthogonal: the Frobenius-optimal gamma
+						// would rescale an (almost) orthogonal seed away
+						// from the solution (sigma = 1 -> gamma = 1/3 ->
+						// reconverge from scratch), destroying the warm
+						// start. ||X^T X - I||_F < 1 bounds singular
+						// values to roughly [0.4, 1.6], where plain Newton
+						// converges quadratically in 2-3 iterations.
+						float Xt9[9], XtX[9];
+						for (int r = 0; r < 3; ++r)
+							for (int c = 0; c < 3; ++c)
+								Xt9[r + 3 * c] = Xraw[c + 3 * r];
+						sMul3(Xt9, Xraw, XtX);
+						float orthoErrSq = 0.0f;
+						for (int i = 0; i < 9; ++i)
+						{
+							const float expect = (i == 0 || i == 4 || i == 8) ? 1.0f : 0.0f;
+							const float d = XtX[i] - expect;
+							orthoErrSq += d * d;
+						}
+						if (orthoErrSq < 1.0f)
+						{
+							for (int i = 0; i < 9; ++i)
+								X[i] = Xraw[i];
+							seeded = true;
+						}
+					}
+				}
+			}
+		}
+		if (!seeded)
+		{
+			// Positive scaling does not change the polar factor.
+			const float scale = 1.0f / std::sqrt(nF * nFinvT);
+			for (int i = 0; i < 9; ++i)
+				X[i] = F[i] * scale;
+		}
 		for (int iter = 0; iter < 24; ++iter)
 		{
+			if (ioIterationCount != nullptr)
+				++(*ioIterationCount);
 			const float detX = sDet3(X);
 			if (detX == 0.0f || !std::isfinite(detX))
 				return false;
@@ -374,17 +450,29 @@ namespace
 
 	/// Corotational linear-elasticity stress: P = R·(λ tr(ε) I + 2μ ε) with
 	/// Biot strain ε = U − I from the polar decomposition F = R·U.
-	bool sCorotationalStress(const Mat44 &inF, float inMu, float inLambda, Mat44 &outP)
+	bool sCorotationalStress(const Mat44 &inF, float inMu, float inLambda, const float *inWarmR, Mat44 &outP, Mat44 *outR, uint64 *ioIterationCount)
 	{
 		Mat44 R, U;
-		if (!sPolarDecomposition(inF, R, U))
+		if (!sPolarDecomposition(inF, inWarmR, R, U, ioIterationCount))
 			return false;
 		Mat44 I = Mat44::sIdentity();
 		Mat44 eps = U - I;
 		float tr = eps.GetColumn3(0).GetX() + eps.GetColumn3(1).GetY() + eps.GetColumn3(2).GetZ();
 		Mat44 Phat = eps * (2.0f * inMu) + I * (inLambda * tr);
 		outP = R.Multiply3x3(Phat);
+		if (outR != nullptr)
+			*outR = R;
 		return true;
+	}
+}
+
+void FEMBody::EnsureWarmRotCache() const
+{
+	const uint32 numTets = uint32(mTets.size());
+	if (uint32(mWarmRotValid.size()) != numTets)
+	{
+		mWarmRot.resize(size_t(numTets) * 9, 0.0f);
+		mWarmRotValid.resize(numTets, uint8(0));
 	}
 }
 
@@ -395,8 +483,17 @@ Mat44 FEMBody::ComputeStress(uint inTetIndex) const
 	if (mSettings.mCorotational)
 	{
 		Mat44 P;
-		if (sCorotationalStress(F, tet.mMu, tet.mLambda, P))
+			EnsureWarmRotCache();
+		const bool hasWarm = inTetIndex < mWarmRotValid.size() && mWarmRotValid[inTetIndex] != 0;
+		Mat44 warmRMat;
+		if (sCorotationalStress(F, tet.mMu, tet.mLambda, hasWarm ? &mWarmRot[inTetIndex * 9] : nullptr, P, &warmRMat, &mPolarIterationCount))
+		{
+			sMat44To9(warmRMat, &mWarmRot[inTetIndex * 9]);
+			mWarmRotValid[inTetIndex] = 1;
 			return P;
+		}
+		if (inTetIndex < mWarmRotValid.size())
+			mWarmRotValid[inTetIndex] = 0; // stale seed after failure: cold next time
 		// Polar decomposition failed (singular F): fall through to Neo-Hookean.
 	}
 	float f[9];

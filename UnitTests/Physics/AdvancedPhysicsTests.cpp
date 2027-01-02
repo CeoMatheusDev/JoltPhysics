@@ -945,6 +945,90 @@ TEST_SUITE("FEMTests")
 		}
 	}
 
+	TEST_CASE("TestCorotationalWarmStart")
+	{
+		// Phase 5.1: warm-started polar decomposition (seed F*Shat^-1 from
+		// the previous tet rotation) must produce the same stress as the
+		// cold iteration (the seed's polar factor is exactly R(F) for any
+		// SPD Shat, so only the iteration count may differ), must use
+		// fewer iterations once warm, and must stay correct after the seed
+		// goes stale (large rigid rotation of the whole body).
+		FEMBody::Settings settings;
+		settings.mCorotational = true;
+		settings.mGroundY = 0.0f;
+		FEMBody warmBody(settings), coldBody(settings);
+		warmBody.CreateBoxGrid(Vec3(-0.75f, 0.1f, -0.75f), Vec3(0.75f, 1.6f, 0.75f), 6, 6, 6);
+		coldBody.CreateBoxGrid(Vec3(-0.75f, 0.1f, -0.75f), Vec3(0.75f, 1.6f, 0.75f), 6, 6, 6);
+		for (int s = 0; s < 60; ++s)
+			warmBody.Step(1.0f / 240.0f);
+		for (uint i = 0; i < warmBody.GetNumVertices(); ++i)
+			coldBody.SetVertexPosition(i, warmBody.GetVertexPosition(i));
+
+		const uint64 warmBefore = warmBody.GetPolarIterationCount();
+		Array<float> warmNorms;
+		for (uint ti = 0; ti < warmBody.GetNumTets(); ++ti)
+		{
+			Mat44 p = warmBody.ComputeStress(ti);
+			float n2 = 0.0f;
+			for (int c = 0; c < 3; ++c)
+				n2 += p.GetColumn3(c).LengthSq();
+			warmNorms.push_back(std::sqrt(n2));
+		}
+		const uint64 warmIters = warmBody.GetPolarIterationCount() - warmBefore;
+
+		const uint64 coldBefore = coldBody.GetPolarIterationCount();
+		float maxRelDiff = 0.0f;
+		for (uint ti = 0; ti < coldBody.GetNumTets(); ++ti)
+		{
+			Mat44 pw = warmBody.ComputeStress(ti);
+			Mat44 pc = coldBody.ComputeStress(ti);
+			float d2 = 0.0f;
+			for (int c = 0; c < 3; ++c)
+				d2 += (pw.GetColumn3(c) - pc.GetColumn3(c)).LengthSq();
+			const float diff = std::sqrt(d2);
+			const float scale = 1.0f + warmNorms[ti];
+			maxRelDiff = std::max(maxRelDiff, diff / scale);
+			CHECK(sAllFinite(pc.GetColumn3(0)));
+		}
+		const uint64 coldIters = coldBody.GetPolarIterationCount() - coldBefore;
+		INFO("warmIters=", warmIters, " coldIters=", coldIters, " maxRelDiff=", maxRelDiff);
+		CHECK(maxRelDiff < 1e-3f); // same converged stress, warm or cold seed
+		CHECK(warmIters < coldIters); // warm sweep uses strictly fewer Newton iterations
+
+		// Stale seed: rotate the warm body rigidly by 120 degrees; its
+		// cached rotations are now far off, but stress must still match a
+		// fresh cold body placed at the same positions.
+		const Quat rot = Quat::sRotation(Vec3(0.3f, 0.8f, 0.5f).Normalized(), 2.1f);
+		const Vec3 center(0.0f, 0.8f, 0.0f);
+		FEMBody staleBody(settings), freshBody(settings);
+		staleBody.CreateBoxGrid(Vec3(-0.75f, 0.1f, -0.75f), Vec3(0.75f, 1.6f, 0.75f), 6, 6, 6);
+		freshBody.CreateBoxGrid(Vec3(-0.75f, 0.1f, -0.75f), Vec3(0.75f, 1.6f, 0.75f), 6, 6, 6);
+		for (int s = 0; s < 30; ++s)
+			staleBody.Step(1.0f / 240.0f); // populate warm cache near identity rotations
+		for (uint i = 0; i < staleBody.GetNumVertices(); ++i)
+		{
+			const Vec3 rp = rot * (staleBody.GetVertexPosition(i) - center) + center;
+			staleBody.SetVertexPosition(i, rp);
+			freshBody.SetVertexPosition(i, rp);
+		}
+		float maxRelDiffStale = 0.0f;
+		for (uint ti = 0; ti < staleBody.GetNumTets(); ++ti)
+		{
+			Mat44 ps = staleBody.ComputeStress(ti);
+			Mat44 pf = freshBody.ComputeStress(ti);
+			float d2 = 0.0f, n2 = 0.0f;
+			for (int c = 0; c < 3; ++c)
+			{
+				d2 += (ps.GetColumn3(c) - pf.GetColumn3(c)).LengthSq();
+				n2 += pf.GetColumn3(c).LengthSq();
+			}
+			maxRelDiffStale = std::max(maxRelDiffStale, std::sqrt(d2) / (1.0f + std::sqrt(n2)));
+			CHECK(sAllFinite(ps.GetColumn3(0)));
+		}
+		INFO("maxRelDiffStale=", maxRelDiffStale);
+		CHECK(maxRelDiffStale < 1e-3f);
+	}
+
 	TEST_CASE("TestFEMAdvancedSettingsSerialization")
 	{
 		FEMBody::Settings settings;
