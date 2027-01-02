@@ -322,6 +322,24 @@ private:
 	Array<VolumeConstraint>	mVolumeConstraints;
 	Array<PlaneCollider>		mPlanes;
 	Array<const SignedDistanceField *> mSDFColliders;
+	// DEM contact enumeration + tangential-history scratch (Phase 5.3).
+	// Derived transient state: never serialized (a restored system starts
+	// with empty contact history, like a cold start).
+	struct DEMContactRecord
+	{
+		uint32	mI = 0, mJ = 0;
+		Vec3	mNormal = Vec3::sZero();	///< (pi - pj) / dist (force on i along +normal)
+		float	mDist = 0.0f;
+		uint32	mHistSlot = 0;			///< Resolved tangential-history slot
+	};
+	Array<Array<DEMContactRecord>> mDEMContactChunks;
+	Array<DEMContactRecord> mDEMContacts;
+	Array<Vec3>			mDEMContactForces;
+	Array<uint64>		mDEMHistKeys;		///< Pair key (min<<32|max); 0 = empty slot
+	Array<Vec3>			mDEMHistDelta;	///< Accumulated tangential displacement per contact
+	Array<uint32>		mDEMHistSeen;		///< Substep stamp for sweep-erase of stale entries
+	uint32				mDEMHistCount = 0;
+	uint32				mDEMStep = 0;
 	SpatialHashGrid		mGrid;
 	ParticleComputeBackend mComputeBackend;
 	VelocityField		mVelocityField;

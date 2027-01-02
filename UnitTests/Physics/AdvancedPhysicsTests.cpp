@@ -345,6 +345,81 @@ TEST_SUITE("ParticleTests")
 		CHECK(sAllFinite(system.GetPosition(b)));
 	}
 
+	TEST_CASE("TestDEMTangentialStickSlip")
+	{
+		// Phase 5.3: the Cundall-Strack tangential history model sustains
+		// static friction. A particle landing on a large pinned sphere
+		// with tangential velocity sticks near the pole for mu = 0.5, but
+		// slides off for mu = 0.05 and mu = 0 (the old viscous surrogate
+		// could not stick at any mu).
+		auto runScene = [](float inFriction, Vec3 &outEndPos, float &outMaxOffset) {
+			ParticleSystem::Settings settings;
+			settings.mMode = EParticleMode::DEM;
+			settings.mGravity = Vec3(0, -9.81f, 0);
+			settings.mDamping = 0.0f;
+			settings.mDEMYoungsModulus = 1e5f;
+			settings.mDEMFriction = inFriction;
+			settings.mDEMContactDamping = 10.0f;
+			ParticleSystem system(settings);
+			system.AddParticle(Vec3::sZero(), Vec3::sZero(), 0.0f, 0.5f); // pinned sphere
+			const uint top = system.AddParticle(Vec3(0, 0.62f, 0), Vec3(0.4f, 0, 0), 1.0f, 0.1f);
+			float maxOffset = 0.0f;
+			for (int s = 0; s < 2000; ++s)
+			{
+				system.Step(1.0f / 1000.0f);
+				const Vec3 p = system.GetPosition(top);
+				maxOffset = std::max(maxOffset, std::sqrt(p.GetX() * p.GetX() + p.GetZ() * p.GetZ()));
+			}
+			outEndPos = system.GetPosition(top);
+			outMaxOffset = maxOffset;
+			CHECK(sAllFinite(outEndPos));
+		};
+		Vec3 endStick, endSlip, endFree;
+		float maxOffStick = 0.0f, maxOffSlip = 0.0f, maxOffFree = 0.0f;
+		runScene(0.5f, endStick, maxOffStick);
+		runScene(0.05f, endSlip, maxOffSlip);
+		runScene(0.0f, endFree, maxOffFree);
+		auto horizOffset = [](const Vec3 &p) { return std::sqrt(p.GetX() * p.GetX() + p.GetZ() * p.GetZ()); };
+		INFO("stick end=", endStick.GetX(), ",", endStick.GetY(), " maxOff=", maxOffStick);
+		INFO("slip end=", endSlip.GetX(), ",", endSlip.GetY(), " maxOff=", maxOffSlip);
+		INFO("free end=", endFree.GetX(), ",", endFree.GetY(), " maxOff=", maxOffFree);
+		CHECK(horizOffset(endStick) < 0.30f); // stuck near the pole
+		CHECK(endStick.GetY() > 0.35f); // still riding on top of the sphere
+		// Low/no friction: slides off the side and falls.
+		const bool slipOff = horizOffset(endSlip) > 0.5f || endSlip.GetY() < 0.25f;
+		const bool freeOff = horizOffset(endFree) > 0.5f || endFree.GetY() < 0.25f;
+		CHECK(slipOff);
+		CHECK(freeOff);
+	}
+
+	TEST_CASE("TestDEMTangentialDissipationAndMomentum")
+	{
+		// Phase 5.3: tangential history forces are equal-and-opposite
+		// (exact momentum conservation) and dissipate kinetic energy in
+		// an oblique collision.
+		ParticleSystem::Settings settings;
+		settings.mMode = EParticleMode::DEM;
+		settings.mGravity = Vec3::sZero();
+		settings.mDamping = 0.0f;
+		settings.mDEMYoungsModulus = 1e5f;
+		settings.mDEMFriction = 0.4f;
+		settings.mDEMContactDamping = 10.0f;
+		ParticleSystem system(settings);
+		system.AddParticle(Vec3(0, 0, 0), Vec3(0.5f, 0.25f, 0), 1.0f, 0.1f);
+		system.AddParticle(Vec3(0.19f, 0, 0), Vec3(0, -0.25f, 0), 1.0f, 0.1f);
+		const Vec3 p0 = system.GetTotalMomentum();
+		const float ke0 = system.GetKineticEnergy();
+		for (int s = 0; s < 500; ++s)
+			system.Step(1.0f / 2000.0f);
+		const Vec3 p1 = system.GetTotalMomentum();
+		const float ke1 = system.GetKineticEnergy();
+		INFO("ke0=", ke0, " ke1=", ke1, " dp=", (p1 - p0).Length());
+		CHECK(sAllFinite(system.GetPosition(0)));
+		CHECK(sAllFinite(system.GetPosition(1)));
+		CHECK((p1 - p0).Length() < 1e-3f); // internal forces only
+		CHECK(ke1 < 0.75f * ke0); // contact damping + tangential slip dissipate
+	}
+
 	TEST_CASE("TestParticleLifecycle")
 	{
 		ParticleSystem system;

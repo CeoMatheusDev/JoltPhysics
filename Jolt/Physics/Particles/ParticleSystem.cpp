@@ -728,48 +728,192 @@ void ParticleSystem::SolveDEM(float inDt, JobSystem *inJobSystem)
 	float EstarInv = 2.0f * (1.0f - nu * nu) / E;
 	float Estar = EstarInv > 0.0f ? 1.0f / EstarInv : E;
 
-	RunParallelRanges(inJobSystem, n, "ParticleDEM_Force", [&](uint begin, uint end) {
-		for (uint beginI = begin; beginI < end; ++beginI)
+	// ---- Contact enumeration (i < j), parallel over particle chunks ----
+	// Phase 5.3: contacts are enumerated once into a flat list so the
+	// tangential history model (below) has a unique, race-free slot per
+	// unordered pair. Chunk-local lists are merged in chunk order, so the
+	// result is deterministic for a fixed job count.
+	auto enumerateRange = [&](uint begin, uint end, Array<DEMContactRecord> &outContacts) {
+		outContacts.clear();
+		for (uint i = begin; i < end; ++i)
 		{
-			uint i = beginI;
-			if (mInvMass[i] <= 0.0f)
-				continue;
 			Vec3 pi(mPosX[i], mPosY[i], mPosZ[i]);
-			Vec3 vi(mVelX[i], mVelY[i], mVelZ[i]);
-			Vec3 f = Vec3::sZero();
 			mGrid.ForEachNeighbor(i, pi, searchR, [&](uint j, Vec3Arg pj, float d2) {
-				float dist = std::sqrt(d2);
-				float overlap = (mRadius[i] + mRadius[j]) - dist;
+				if (j <= i)
+					return;
+				if (mInvMass[i] <= 0.0f && mInvMass[j] <= 0.0f)
+					return; // both pinned: no force can act
+				const float dist = std::sqrt(d2);
+				const float overlap = (mRadius[i] + mRadius[j]) - dist;
 				if (overlap <= 0.0f || dist < 1e-12f)
 					return;
-				// Only apply i<j contacts once per ordered pair by processing both directions with 0.5 factor
-				// is wasteful; instead each thread computes full force on its own particle (Newton handled below
-				// by the counterpart neighbour visit). This keeps races impossible without atomics.
-				Vec3 nrm = (pi - pj) / dist;
-				float Rstar = (mRadius[i] * mRadius[j]) / std::max(mRadius[i] + mRadius[j], 1e-12f);
-				float kn = 2.0f * Estar * std::sqrt(Rstar) * std::sqrt(std::max(overlap, 0.0f));
-				kn = std::max(kn, 1.0f);
-				Vec3 vj(mVelX[j], mVelY[j], mVelZ[j]);
-				float relVn = (vi - vj).Dot(nrm);
-				float cn = 2.0f * std::sqrt(std::max(kn * std::min(1.0f / mInvMass[i], mInvMass[j] > 0.0f ? 1.0f / mInvMass[j] : 1.0f / mInvMass[i]), 0.0f)) * mSettings.mDEMContactDamping * 0.05f;
-				float fn = kn * overlap - cn * relVn;
-				fn = std::max(fn, 0.0f);
-				Vec3 force = nrm * fn;
-				// Tangential: relative tangential velocity, Coulomb-clamped.
-				Vec3 relV = vi - vj;
-				Vec3 vt = relV - nrm * relVn;
-				float kt = kn * 2.0f / 3.0f;
-				Vec3 ft = -vt * kt * 0.001f * inDt; // viscous shear surrogate scaled to stability
-				float maxFriction = mSettings.mDEMFriction * fn;
-				float ftLen = ft.Length();
-				if (ftLen > maxFriction && ftLen > 0.0f)
-					ft *= (maxFriction / ftLen);
-				force += ft;
-				f += force;
+				DEMContactRecord rec;
+				rec.mI = i;
+				rec.mJ = j;
+				rec.mNormal = (pi - pj) / dist;
+				rec.mDist = dist;
+				outContacts.push_back(rec);
 			});
-			mForce[i] += f;
+		}
+	};
+	mDEMContacts.clear();
+	const uint numChunks = (inJobSystem && n >= 1024) ? std::min<uint>(uint(inJobSystem->GetMaxConcurrency()), 32) : 1;
+	if (numChunks <= 1)
+	{
+		enumerateRange(0, n, mDEMContacts);
+	}
+	else
+	{
+		if (mDEMContactChunks.size() != numChunks)
+			mDEMContactChunks.resize(numChunks);
+		const uint chunk = (n + numChunks - 1) / numChunks;
+		JobSystem::Barrier *barrier = inJobSystem->CreateBarrier();
+		Array<JobSystem::JobHandle> jobs;
+		for (uint c = 0; c < numChunks; ++c)
+		{
+			const uint begin = c * chunk;
+			const uint end = std::min(begin + chunk, n);
+			if (begin >= end)
+				continue;
+			jobs.push_back(inJobSystem->CreateJob("ParticleDEM_Enumerate", Color::sOrange, [&, begin, end, c]() { enumerateRange(begin, end, mDEMContactChunks[c]); }, 0));
+		}
+		for (auto &h : jobs)
+			barrier->AddJob(h);
+		inJobSystem->WaitForJobs(barrier);
+		inJobSystem->DestroyBarrier(barrier);
+		for (const Array<DEMContactRecord> &chunkContacts : mDEMContactChunks)
+			for (const DEMContactRecord &rec : chunkContacts)
+				mDEMContacts.push_back(rec);
+	}
+
+	// ---- Tangential-history slot resolution (sequential) ----
+	// Open-addressing flat table keyed by the unordered pair; slots are
+	// resolved before the parallel force pass so each contact owns a
+	// unique slot. Entries not seen this substep are swept afterwards.
+	++mDEMStep;
+	if (mDEMStep == 0)
+	{
+		std::fill(mDEMHistSeen.begin(), mDEMHistSeen.end(), 0u);
+		mDEMStep = 1;
+	}
+	auto histGrow = [&]() {
+		const size_t oldSize = mDEMHistKeys.size();
+		const size_t newSize = oldSize == 0 ? 1024 : oldSize * 2;
+		Array<uint64> newKeys(newSize, uint64(0));
+		Array<Vec3> newDelta(newSize, Vec3::sZero());
+		Array<uint32> newSeen(newSize, 0u);
+		const size_t mask = newSize - 1;
+		for (size_t s = 0; s < oldSize; ++s)
+		{
+			const uint64 key = mDEMHistKeys[s];
+			if (key == 0)
+				continue;
+			size_t slot = size_t((key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+			while (newKeys[slot] != 0)
+				slot = (slot + 1) & mask;
+			newKeys[slot] = key;
+			newDelta[slot] = mDEMHistDelta[s];
+			newSeen[slot] = mDEMHistSeen[s];
+		}
+		mDEMHistKeys = std::move(newKeys);
+		mDEMHistDelta = std::move(newDelta);
+		mDEMHistSeen = std::move(newSeen);
+	};
+	auto histSlotFor = [&](uint32 i, uint32 j) -> uint32 {
+		const uint64 key = (uint64(i) << 32) | uint64(j);
+		if (mDEMHistKeys.empty() || (size_t(mDEMHistCount) + 1) * 10 > mDEMHistKeys.size() * 7)
+			histGrow();
+		const size_t mask = mDEMHistKeys.size() - 1;
+		size_t slot = size_t((key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+		while (true)
+		{
+			if (mDEMHistKeys[slot] == 0)
+			{
+				mDEMHistKeys[slot] = key;
+				mDEMHistDelta[slot] = Vec3::sZero();
+				++mDEMHistCount;
+				break;
+			}
+			if (mDEMHistKeys[slot] == key)
+				break;
+			slot = (slot + 1) & mask;
+		}
+		mDEMHistSeen[slot] = mDEMStep;
+		return uint32(slot);
+	};
+	for (DEMContactRecord &rec : mDEMContacts)
+		rec.mHistSlot = histSlotFor(rec.mI, rec.mJ);
+
+	// ---- Contact forces (parallel over contacts; unique history slots) ----
+	// Normal: linearised Hertz + contact damping, identical formulas to
+	// the pre-5.3 per-particle loop. Tangential: Cundall-Strack history
+	// model - the accumulated tangential displacement delta is integrated
+	// from the relative tangential velocity, transported onto the current
+	// tangent plane, and Ft = -kt*delta - ct*vt is Coulomb-clamped to
+	// mu*Fn (with delta rescaled on clamp so storage stays consistent
+	// with the applied force). Unlike the previous viscous surrogate this
+	// sustains static friction: a sticking contact's delta grows until
+	// Ft balances the applied shear. kt = (2/3) kn (Mindlin ratio), same
+	// as the surrogate's stiffness scale.
+	mDEMContactForces.resize(mDEMContacts.size());
+	RunParallelRanges(inJobSystem, uint(mDEMContacts.size()), "ParticleDEM_Force", [&](uint begin, uint end) {
+		for (uint idx = begin; idx < end; ++idx)
+		{
+			const DEMContactRecord &rec = mDEMContacts[idx];
+			const uint i = rec.mI, j = rec.mJ;
+			const Vec3 vi(mVelX[i], mVelY[i], mVelZ[i]);
+			const Vec3 vj(mVelX[j], mVelY[j], mVelZ[j]);
+			const float overlap = (mRadius[i] + mRadius[j]) - rec.mDist;
+			const float Rstar = (mRadius[i] * mRadius[j]) / std::max(mRadius[i] + mRadius[j], 1e-12f);
+			float kn = 2.0f * Estar * std::sqrt(Rstar) * std::sqrt(std::max(overlap, 0.0f));
+			kn = std::max(kn, 1.0f);
+			const float relVn = (vi - vj).Dot(rec.mNormal);
+			const float minMass = (mInvMass[i] > 0.0f && mInvMass[j] > 0.0f)
+				? std::min(1.0f / mInvMass[i], 1.0f / mInvMass[j])
+				: (mInvMass[i] > 0.0f ? 1.0f / mInvMass[i] : 1.0f / mInvMass[j]);
+			const float cn = 2.0f * std::sqrt(std::max(kn * minMass, 0.0f)) * mSettings.mDEMContactDamping * 0.05f;
+			float fn = kn * overlap - cn * relVn;
+			fn = std::max(fn, 0.0f);
+			Vec3 force = rec.mNormal * fn;
+			// Tangential history update + force (equal-opposite via scatter).
+			Vec3 &delta = mDEMHistDelta[rec.mHistSlot];
+			const Vec3 vt = (vi - vj) - rec.mNormal * relVn;
+			delta += vt * inDt;
+			delta -= rec.mNormal * delta.Dot(rec.mNormal); // transport to current tangent plane
+			const float kt = kn * (2.0f / 3.0f);
+			const float ct = 2.0f * std::sqrt(std::max(kt * minMass, 0.0f)) * mSettings.mDEMContactDamping * 0.05f;
+			Vec3 ft = -delta * kt - vt * ct;
+			const float maxFriction = mSettings.mDEMFriction * fn;
+			const float ftLen = ft.Length();
+			if (ftLen > maxFriction && ftLen > 0.0f)
+			{
+				const float s = maxFriction / ftLen;
+				ft *= s;
+				delta *= s; // keep stored displacement consistent with clamped force
+			}
+			force += ft;
+			mDEMContactForces[idx] = force;
 		}
 	});
+
+	// ---- Scatter (equal-and-opposite) + stale-history sweep ----
+	for (size_t idx = 0; idx < mDEMContacts.size(); ++idx)
+	{
+		const DEMContactRecord &rec = mDEMContacts[idx];
+		const Vec3 &f = mDEMContactForces[idx];
+		mForce[rec.mI] += f;
+		if (mInvMass[rec.mJ] > 0.0f)
+			mForce[rec.mJ] -= f;
+	}
+	for (size_t s = 0; s < mDEMHistKeys.size(); ++s)
+	{
+		if (mDEMHistKeys[s] != 0 && mDEMHistSeen[s] != mDEMStep)
+		{
+			mDEMHistKeys[s] = 0;
+			--mDEMHistCount;
+		}
+	}
+
 	// Semi-implicit Euler with substep stability guard (explicit DEM requires small dt).
 	for (uint i = 0; i < n; ++i)
 	{
