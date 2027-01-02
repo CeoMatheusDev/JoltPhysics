@@ -3254,6 +3254,198 @@ TEST_SUITE("AdvancedStressTests")
 	}
 }
 
+TEST_SUITE("AdvancedRandomizedTests")
+{
+	// Phase 5.4: seeded randomized property sweeps. All randomness comes
+	// from a local LCG with fixed seeds, so runs are bit-reproducible.
+	struct LCG
+	{
+		uint32 mState;
+		explicit LCG(uint32 inSeed) : mState(inSeed * 2654435761u + 12345u) { }
+		float Next()
+		{
+			mState = mState * 1664525u + 1013904223u;
+			return float((mState >> 8) & 0xFFFFFFu) / 16777216.0f;
+		}
+		float Range(float inMin, float inMax) { return inMin + (inMax - inMin) * Next(); }
+		Vec3 RandomUnit()
+		{
+			Vec3 v(Range(-1, 1), Range(-1, 1), Range(-1, 1));
+			if (v.LengthSq() < 1e-6f)
+				v = Vec3::sAxisX();
+			return v.Normalized();
+		}
+	};
+
+	TEST_CASE("TestRandomizedFEMInvariants")
+	{
+		for (uint seed = 1; seed <= 6; ++seed)
+		{
+			LCG rng(seed);
+			FEMBody::Settings settings;
+			settings.mYoungsModulus = rng.Range(1e3f, 1e5f);
+			settings.mCorotational = (seed % 2) == 0;
+			settings.mGroundY = 0.0f;
+			FEMBody body(settings);
+			const float size = rng.Range(0.3f, 0.6f);
+			const uint cells = 2 + uint(rng.Next() * 4.0f); // 2..5
+			CHECK(body.CreateBoxGrid(Vec3(-0.5f * size, 0.3f, -0.5f * size), Vec3(0.5f * size, 0.3f + size, 0.5f * size), cells, cells, cells));
+			const float restVolume = body.GetCurrentVolume();
+			CHECK(restVolume > 0.0f);
+			for (int step = 0; step < 240; ++step)
+			{
+				body.Step(1.0f / 240.0f);
+				if ((step % 60) == 59)
+				{
+					for (uint i = 0; i < body.GetNumVertices(); ++i)
+						CHECK(sAllFinite(body.GetVertexPosition(i)));
+					const float ratio = body.GetCurrentVolume() / restVolume;
+					if (step >= 119)
+					{
+						INFO("seed=", seed, " volumeRatio=", ratio);
+						CHECK(ratio > 0.25f);
+						CHECK(ratio < 2.5f);
+					}
+				}
+			}
+			INFO("seed=", seed, " inverted=", body.GetLastStepInvertedElementCount(), " tets=", body.GetNumTets());
+			CHECK(body.GetLastStepInvertedElementCount() < std::max(2u, body.GetNumTets() / 20));
+		}
+	}
+
+	TEST_CASE("TestRandomizedArticulationStability")
+	{
+		for (uint seed = 1; seed <= 5; ++seed)
+		{
+			LCG rng(seed * 7919u);
+			ArticulatedSystem system;
+			system.SetGravity(Vec3(0, -9.81f, 0));
+			ArticulatedLink base;
+			base.mMass = 0.0f;
+			base.mParent = -1;
+			base.mJointType = EArticulationJointType::Fixed;
+			system.AddLink(base);
+			const int numLinks = 3 + int(rng.Next() * 10.0f); // 3..12
+			float prevLen = 0.0f;
+			for (int i = 1; i <= numLinks; ++i)
+			{
+				ArticulatedLink link;
+				link.mMass = rng.Range(0.3f, 2.0f);
+				const float inertia = rng.Range(0.01f, 0.1f);
+				link.mInertiaDiagonal = Vec3(inertia, inertia, inertia);
+				link.mParent = i - 1;
+				const float typePick = rng.Next();
+				link.mJointType = typePick < 0.5f ? EArticulationJointType::Revolute
+					: (typePick < 0.75f ? EArticulationJointType::Prismatic : EArticulationJointType::Spherical);
+				link.mAxis = rng.RandomUnit();
+				link.mParentAnchor = i == 1 ? Vec3::sZero() : Vec3(0, -prevLen, 0);
+				const float len = rng.Range(0.2f, 0.5f);
+				link.mChildAnchor = Vec3(0, len, 0);
+				prevLen = len;
+				system.AddLink(link);
+			}
+			system.UpdateKinematics();
+			for (uint k = 0; k < system.GetNumDOFs(); ++k)
+			{
+				system.SetPosition(k, rng.Range(-0.6f, 0.6f));
+				system.SetVelocity(k, rng.Range(-1.0f, 1.0f));
+			}
+			system.UpdateKinematics();
+			for (int step = 0; step < 480; ++step)
+			{
+				system.Step(1.0f / 480.0f);
+				if ((step % 120) == 119)
+				{
+					for (uint k = 0; k < system.GetNumDOFs(); ++k)
+					{
+						CHECK(std::isfinite(system.GetPosition(k)));
+						CHECK(std::isfinite(system.GetVelocity(k)));
+					}
+					CHECK(std::isfinite(system.GetKineticEnergy()));
+				}
+			}
+		}
+	}
+
+	TEST_CASE("TestRandomizedSPHMomentum")
+	{
+		for (uint seed = 1; seed <= 3; ++seed)
+		{
+			LCG rng(seed * 104729u);
+			ParticleSystem::Settings settings;
+			settings.mMode = EParticleMode::SPH;
+			settings.mGravity = Vec3::sZero();
+			settings.mDamping = 0.0f;
+			settings.mViscosity = 0.0f;
+			settings.mRestDensity = 1000.0f;
+			settings.mGasConstant = 100.0f;
+			settings.mSmoothingLength = 0.15f;
+			ParticleSystem system(settings);
+			for (int z = 0; z < 4; ++z)
+				for (int y = 0; y < 5; ++y)
+					for (int x = 0; x < 6; ++x)
+					{
+						Vec3 p(0.09f * x + rng.Range(-0.02f, 0.02f), 0.09f * y + rng.Range(-0.02f, 0.02f), 0.09f * z + rng.Range(-0.02f, 0.02f));
+						Vec3 v(rng.Range(-0.5f, 0.5f), rng.Range(-0.5f, 0.5f), rng.Range(-0.5f, 0.5f));
+						system.AddParticle(p, v, 0.5f, 0.03f);
+					}
+			const Vec3 p0 = system.GetTotalMomentum();
+			for (int s = 0; s < 240; ++s)
+				system.Step(1.0f / 240.0f);
+			const Vec3 p1 = system.GetTotalMomentum();
+			INFO("seed=", seed, " dp=", (p1 - p0).Length(), " |p0|=", p0.Length());
+			for (uint i = 0; i < system.GetNumParticles(); ++i)
+				CHECK(sAllFinite(system.GetPosition(i)));
+			CHECK((p1 - p0).Length() < 0.01f * (1.0f + p0.Length()));
+		}
+	}
+
+	TEST_CASE("TestRandomizedDEMBoundedEnergy")
+	{
+		for (uint seed = 1; seed <= 3; ++seed)
+		{
+			LCG rng(seed * 31u);
+			ParticleSystem::Settings settings;
+			settings.mMode = EParticleMode::DEM;
+			settings.mGravity = Vec3(0, -9.81f, 0);
+			settings.mDamping = 0.0f;
+			settings.mDEMYoungsModulus = 1e6f;
+			settings.mDEMFriction = 0.4f;
+			settings.mDEMContactDamping = 10.0f;
+			ParticleSystem system(settings);
+			float totalMass = 0.0f;
+			for (int i = 0; i < 50; ++i)
+			{
+				Vec3 p(rng.Range(-0.4f, 0.4f), rng.Range(0.3f, 0.8f), rng.Range(-0.4f, 0.4f));
+				Vec3 v(rng.Range(-0.5f, 0.5f), rng.Range(-0.2f, 0.2f), rng.Range(-0.5f, 0.5f));
+				const float mass = rng.Range(0.5f, 2.0f);
+				totalMass += mass;
+				system.AddParticle(p, v, mass, rng.Range(0.02f, 0.05f));
+			}
+			ParticleSystem::PlaneCollider ground;
+			ground.mNormal = Vec3::sAxisY();
+			ground.mOffset = 0.0f;
+			ground.mFriction = 0.5f;
+			system.AddPlaneCollider(ground);
+			const float keBound = system.GetKineticEnergy() + totalMass * 9.81f * 1.0f;
+			float maxKE = 0.0f;
+			for (int s = 0; s < 600; ++s)
+			{
+				system.Step(1.0f / 1000.0f);
+				maxKE = std::max(maxKE, system.GetKineticEnergy());
+				if ((s % 100) == 99)
+					for (uint i = 0; i < system.GetNumParticles(); ++i)
+					{
+						CHECK(sAllFinite(system.GetPosition(i)));
+						CHECK(system.GetPosition(i).GetY() > -0.02f);
+					}
+			}
+			INFO("seed=", seed, " maxKE=", maxKE, " bound=", keBound);
+			CHECK(maxKE < 2.0f * keBound + 1.0f); // no energy creation beyond potential release
+		}
+	}
+}
+
 TEST_SUITE("AdvancedSerializationTests")
 {
 	TEST_CASE("TestParticleSystemObjectStream")
