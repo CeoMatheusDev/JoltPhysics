@@ -280,48 +280,46 @@ uint ArticulatedSystem::DescendantOrSelf(uint inLink, uint inAncestor) const
 
 void ArticulatedSystem::AddExternalForce(uint inLink, Vec3Arg inWorldPoint, Vec3Arg inForce)
 {
-	// Map through Jacobians (requires current kinematics; refresh cheaply).
-	UpdateKinematics();
-	Vec3 com = GetLinkCenterOfMassPosition(inLink);
+	UpdateKinematics(); // ensures derived structure (DOF table, force buffer)
+	if (inLink >= mLinks.size())
+		return;
+	// Exact generalized force tau = J^T F with per-DOF world axes/joint
+	// points from the same FK used by the mass matrix and the point
+	// helpers. (Phase 5.2: previously spherical sub-axes all used the
+	// final child frame axis - an approximation that is only exact for
+	// single-axis revolute joints; the sequentially composed sub-axis
+	// frames from ComputeDOFWorldFK are exact for every joint type.)
+	Array<Vec3> axisWorld, jointWorld, linkCom;
+	Array<Mat44> linkRot;
+	ComputeDOFWorldFK(axisWorld, jointWorld, linkRot, linkCom);
 	for (uint k = 0; k < mNumDOFs; ++k)
 	{
 		const DOFInfo &dof = mDOFs[k];
 		if (!DescendantOrSelf(inLink, dof.mLink))
 			continue;
-		Vec3 axisWorld = mStates[dof.mLink].mWorld.Multiply3x3Transposed(Vec3::sZero()); // placeholder, computed below properly
-		(void)axisWorld;
-		// Recompute axis/joint point from stored state: joint point is in child state.
-		Vec3 jointWorld = mStates[dof.mLink].mJointPointWorld;
-		Vec3 jv;
-		if (dof.mIsPrismatic)
-		{
-			// Axis world stored via link rotation * local axis (prismatic: parent frame == child frame rotation)
-			jv = jointWorld; // replaced below
-			jv = GetLinkWorldTransform(dof.mLink).Multiply3x3(dof.mLocalAxis);
-			mGeneralizedForces[k] += jv.Dot(inForce);
-		}
-		else
-		{
-			Vec3 ax = mStates[dof.mLink].mWorld.Multiply3x3(dof.mLocalAxis);
-			// For multi-axis joints this is an approximation using the final frame;
-			// exact per-sub-axis axes are used internally in Step via ForwardKinematics caches.
-			jv = ax.Cross(inWorldPoint - jointWorld);
-			mGeneralizedForces[k] += jv.Dot(inForce);
-			(void)com;
-		}
+		const Vec3 jv = dof.mIsPrismatic ? axisWorld[k] : axisWorld[k].Cross(inWorldPoint - jointWorld[k]);
+		mGeneralizedForces[k] += jv.Dot(inForce);
 	}
 }
 
 void ArticulatedSystem::AddExternalTorque(uint inLink, Vec3Arg inTorque)
 {
-	UpdateKinematics();
+	UpdateKinematics(); // ensures derived structure (DOF table, force buffer)
+	if (inLink >= mLinks.size())
+		return;
+	// tau_k = axis_k . T for rotational DOFs (angular Jacobian rows are
+	// the per-sub-axis world axes; prismatic DOFs are unaffected by a
+	// pure torque). Exact per-sub-axis axes via ComputeDOFWorldFK
+	// (Phase 5.2, see AddExternalForce).
+	Array<Vec3> axisWorld, jointWorld, linkCom;
+	Array<Mat44> linkRot;
+	ComputeDOFWorldFK(axisWorld, jointWorld, linkRot, linkCom);
 	for (uint k = 0; k < mNumDOFs; ++k)
 	{
 		const DOFInfo &dof = mDOFs[k];
 		if (dof.mIsPrismatic || !DescendantOrSelf(inLink, dof.mLink))
 			continue;
-		Vec3 ax = mStates[dof.mLink].mWorld.Multiply3x3(dof.mLocalAxis);
-		mGeneralizedForces[k] += ax.Dot(inTorque);
+		mGeneralizedForces[k] += axisWorld[k].Dot(inTorque);
 	}
 }
 

@@ -1530,6 +1530,105 @@ TEST_SUITE("ArticulationTests")
 		CHECK(sAllFinite(system.GetLinkCenterOfMassPosition(1)));
 		CHECK(std::isfinite(system.GetKineticEnergy()));
 	}
+
+	TEST_CASE("TestSphericalExternalForceMapping")
+	{
+		// Phase 5.2: AddExternalForce/AddExternalTorque must map through
+		// the exact per-sub-axis Jacobians (sequentially composed frames),
+		// not the final child frame. Oracle: finite-difference point
+		// Jacobian J (from FK transforms) gives tau = J^T F independently;
+		// with qd = 0 and no gravity, one tiny Step must produce
+		// qd = dt * M^-1 tau with M from ComputeMassMatrix. The torque
+		// mapping is validated against an equivalent force couple.
+		auto makeSystem = [](ArticulatedSystem &system) {
+			system.AddLink(sMakeLink(0.0f, Vec3(1, 1, 1), -1, EArticulationJointType::Fixed, Vec3::sAxisX(), Vec3::sZero(), Vec3::sZero()));
+			system.AddLink(sMakeLink(2.0f, Vec3(0.1f, 0.2f, 0.3f), 0, EArticulationJointType::Spherical, Vec3::sAxisX(), Vec3::sZero(), Vec3(0, 0.5f, 0)));
+			system.SetGravity(Vec3::sZero());
+			system.SetPosition(0, 0.4f);
+			system.SetPosition(1, -0.7f);
+			system.SetPosition(2, 0.9f);
+			system.UpdateKinematics();
+		};
+		// Solve M x = b (3x3, Cramer) for the oracle acceleration.
+		auto solve3 = [](const Array<float> &m, const float *b, float *x) {
+			const float a = m[0], bb = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], i = m[8];
+			const float det = a * (e * i - f * h) - bb * (d * i - f * g) + c * (d * h - e * g);
+			x[0] = (b[0] * (e * i - f * h) - bb * (b[1] * i - f * b[2]) + c * (b[1] * h - e * b[2])) / det;
+			x[1] = (a * (b[1] * i - f * b[2]) - b[0] * (d * i - f * g) + c * (d * b[2] - b[1] * g)) / det;
+			x[2] = (a * (e * b[2] - b[1] * h) - bb * (d * b[2] - b[1] * g) + b[0] * (d * h - e * g)) / det;
+		};
+
+		ArticulatedSystem oracle;
+		makeSystem(oracle);
+		const Vec3 com = oracle.GetLinkCenterOfMassPosition(1);
+		const Mat44 world = oracle.GetLinkWorldTransform(1);
+		const Vec3 localOffset(0.3f, 0.1f, -0.2f);
+		const Vec3 pointWorld = com + world.Multiply3x3(localOffset);
+		const Vec3 force(1.5f, -2.0f, 0.7f);
+		// Finite-difference Jacobian columns dp/dq_k.
+		float tauOracle[3] = { 0, 0, 0 };
+		{
+			const float h = 1e-4f;
+			const float q0[3] = { 0.4f, -0.7f, 0.9f };
+			for (int k = 0; k < 3; ++k)
+			{
+				oracle.SetPosition(uint(k), q0[k] + h);
+				oracle.UpdateKinematics();
+				const Vec3 pp = oracle.GetLinkCenterOfMassPosition(1) + oracle.GetLinkWorldTransform(1).Multiply3x3(localOffset);
+				oracle.SetPosition(uint(k), q0[k] - h);
+				oracle.UpdateKinematics();
+				const Vec3 pm = oracle.GetLinkCenterOfMassPosition(1) + oracle.GetLinkWorldTransform(1).Multiply3x3(localOffset);
+				oracle.SetPosition(uint(k), q0[k]);
+				const Vec3 jacCol = (pp - pm) * (1.0f / (2.0f * h));
+				tauOracle[k] = jacCol.Dot(force);
+			}
+			oracle.UpdateKinematics();
+		}
+		Array<float> massMatrix;
+		oracle.ComputeMassMatrix(massMatrix);
+		CHECK(massMatrix.size() == 9);
+		float expectedQdd[3];
+		solve3(massMatrix, tauOracle, expectedQdd);
+
+		ArticulatedSystem driven;
+		makeSystem(driven);
+		driven.AddExternalForce(1, pointWorld, force);
+		const float dt = 1e-4f;
+		driven.Step(dt);
+		INFO("expectedQdd=", expectedQdd[0], ",", expectedQdd[1], ",", expectedQdd[2]);
+		for (int k = 0; k < 3; ++k)
+		{
+			const float got = driven.GetVelocity(uint(k)) / dt;
+			INFO("k=", k, " got=", got, " expected=", expectedQdd[k]);
+			CHECK_APPROX_EQUAL(got, expectedQdd[k], 0.02f * (1.0f + std::fabs(expectedQdd[k])));
+		}
+
+		// Torque mapping: couple equivalence. T = (p+ - p-) x F with
+		// F = -(a x T)/(2 eps), a unit vector perpendicular to T.
+		const Vec3 torque(0.5f, 1.0f, -0.7f);
+		Vec3 aDir = torque.Cross(Vec3::sAxisY());
+		if (aDir.LengthSq() < 1e-6f)
+			aDir = torque.Cross(Vec3::sAxisX());
+		aDir = aDir.Normalized();
+		const float eps = 0.01f;
+		const Vec3 coupleForce = -(aDir.Cross(torque)) * (1.0f / (2.0f * eps));
+		ArticulatedSystem torqueDriven, coupleDriven;
+		makeSystem(torqueDriven);
+		makeSystem(coupleDriven);
+		const Vec3 comT = torqueDriven.GetLinkCenterOfMassPosition(1);
+		torqueDriven.AddExternalTorque(1, torque);
+		coupleDriven.AddExternalForce(1, comT + aDir * eps, coupleForce);
+		coupleDriven.AddExternalForce(1, comT - aDir * eps, -coupleForce);
+		torqueDriven.Step(dt);
+		coupleDriven.Step(dt);
+		for (int k = 0; k < 3; ++k)
+		{
+			const float vd = torqueDriven.GetVelocity(uint(k));
+			const float vc = coupleDriven.GetVelocity(uint(k));
+			INFO("k=", k, " torqueQd=", vd, " coupleQd=", vc);
+			CHECK_APPROX_EQUAL(vd, vc, 0.02f * (1.0f + std::fabs(vc)));
+		}
+	}
 }
 
 TEST_SUITE("SDFShapeTests")
