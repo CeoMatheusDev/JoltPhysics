@@ -830,6 +830,42 @@ void MeshShape::CastRay(const RayCast &inRay, const RayCastSettings &inRayCastSe
 	WalkTreePerTriangle(inSubShapeIDCreator, visitor);
 }
 
+void MeshShape::CollideTriangles(const SubShapeIDCreator &inSubShapeIDCreator, TriangleVisitor &ioVisitor) const
+{
+	struct ChainedVisitor
+	{
+		ChainedVisitor(TriangleVisitor &ioVisitor) :
+			mVisitor(ioVisitor)
+		{
+		}
+
+		bool	ShouldAbort() const
+		{
+			return mVisitor.ShouldAbort();
+		}
+
+		bool	ShouldVisitNode(int inStackTop) const
+		{
+			return mVisitor.ShouldVisitNode(inStackTop);
+		}
+
+		int		VisitNodes(Vec4Arg inBoundsMinX, Vec4Arg inBoundsMinY, Vec4Arg inBoundsMinZ, Vec4Arg inBoundsMaxX, Vec4Arg inBoundsMaxY, Vec4Arg inBoundsMaxZ, UVec4 &ioProperties, int inStackTop)
+		{
+			return mVisitor.VisitNodes(inBoundsMinX, inBoundsMinY, inBoundsMinZ, inBoundsMaxX, inBoundsMaxY, inBoundsMaxZ, ioProperties, inStackTop);
+		}
+
+		void	VisitTriangle(Vec3Arg inV1, Vec3Arg inV2, Vec3Arg inV3, uint8 inActiveEdges, const SubShapeID &inSubShapeID)
+		{
+			mVisitor.VisitTriangle(inV1, inV2, inV3, inActiveEdges, inSubShapeID);
+		}
+
+		TriangleVisitor &mVisitor;
+	};
+
+	ChainedVisitor chained(ioVisitor);
+	WalkTreePerTriangle(inSubShapeIDCreator, chained);
+}
+
 void MeshShape::CollidePoint(Vec3Arg inPoint, const SubShapeIDCreator &inSubShapeIDCreator, CollidePointCollector &ioCollector, const ShapeFilter &inShapeFilter) const
 {
 	sCollidePointUsingRayCast(*this, inPoint, inSubShapeIDCreator, ioCollector, inShapeFilter);

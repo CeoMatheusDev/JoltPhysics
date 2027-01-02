@@ -5,6 +5,7 @@
 #include <Jolt/Physics/Collision/Shape/SDFShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/CollisionDispatch.h>
 #include <Jolt/Physics/Collision/CollideShapeVsShapePerLeaf.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
@@ -452,14 +453,38 @@ namespace
 	}
 
 	/// Triangle-soup shapes (Mesh, HeightField, SoftBody, Plane and user
-	/// non-convex shapes) vs SDF: iterate the shape's world-space triangles
-	/// overlapping the SDF bounds (Shape::GetTriangles*) and emit a contact
-	/// per surface sample point inside the field. Sampling density follows
-	/// the field cell size (edges subdivided to <= 2 cells, capped).
-	/// Note: contacts carry the whole-shape sub-shape ID of shape 1, so
-	/// per-triangle materials of a MeshShape are approximated by the
-	/// material of its first triangle in SDF contacts (use convex compound
-	/// pieces for exact per-piece materials).
+	/// non-convex shapes) vs SDF: iterate the shape1 triangles overlapping
+	/// the SDF bounds and emit a contact per surface sample point inside
+	/// the field. Sampling density follows the field cell size (edges
+	/// subdivided to <= 2 cells, capped). A MeshShape partner uses the
+	/// exact per-triangle sub shape IDs (so per-triangle materials resolve
+	/// through MeshShape::GetMaterial); other partners use the whole-shape
+	/// sub shape ID of shape 1.
+	inline void sEmitSDFTriangleContacts(Vec3Arg inF0, Vec3Arg inF1, Vec3Arg inF2, const SubShapeID &inSubShapeID1, const SignedDistanceField *inField, float inMaxSep, float inSampleStep, Mat44Arg inCOM2, Vec3Arg inScale2, Vec3Arg inCenterOfMass2, const SubShapeID &inSubShapeID2, BodyID inBodyID, CollideShapeCollector &ioCollector)
+	{
+		float maxEdge = std::max({ (inF1 - inF0).Length(), (inF2 - inF1).Length(), (inF0 - inF2).Length() });
+		int subdiv = int(std::ceil(maxEdge / inSampleStep));
+		subdiv = Clamp(subdiv, 1, 12);
+		for (int i = 0; i <= subdiv; ++i)
+		{
+			for (int j = 0; j <= subdiv - i; ++j)
+			{
+				int k = subdiv - i - j;
+				Vec3 p = (inF0 * float(i) + inF1 * float(j) + inF2 * float(k)) / float(subdiv);
+				float d = inField->Sample(p);
+				if (d > inMaxSep)
+					continue;
+				Vec3 grad = inField->SampleGradient(p);
+				Vec3 normalWorld = sFieldDirToWorld(inCOM2, inScale2, grad); // from SDF toward shape1
+				Vec3 cp1 = sFieldToWorld(inCOM2, inScale2, inCenterOfMass2, p);
+				Vec3 cp2 = sFieldToWorld(inCOM2, inScale2, inCenterOfMass2, p - grad * d);
+				ioCollector.AddHit(CollideShapeResult(cp1, cp2, -normalWorld, -d, inSubShapeID1, inSubShapeID2, inBodyID));
+				if (ioCollector.ShouldEarlyOut())
+					return;
+			}
+		}
+	}
+
 	void sCollideTrianglesVsSDF(const Shape *inShape1, const Shape *inShape2, Vec3Arg inScale1, Vec3Arg inScale2, Mat44Arg inCenterOfMassTransform1, Mat44Arg inCenterOfMassTransform2, const SubShapeIDCreator &inSubShapeIDCreator1, const SubShapeIDCreator &inSubShapeIDCreator2, const CollideShapeSettings &inCollideShapeSettings, CollideShapeCollector &ioCollector, const ShapeFilter &inShapeFilter)
 	{
 		JPH_ASSERT(inShape2->GetSubType() == EShapeSubType::User1);
@@ -478,6 +503,69 @@ namespace
 		const float cell = std::max(field->GetCellSize(), 1e-6f);
 		const float sampleStep = 2.0f * cell;
 		const BodyID bodyID = TransformedShape::sGetBodyID(ioCollector.GetContext());
+		const Vec3 fieldCOM = sdfShape->GetCenterOfMass();
+
+		// MeshShape partner: walk the tree emitting exact per-triangle IDs.
+		if (inShape1->GetSubType() == EShapeSubType::Mesh)
+		{
+			struct MeshVisitor : public MeshShape::TriangleVisitor
+			{
+				MeshVisitor(const Shape *inShape, const SignedDistanceField *inField, float inMaxSep, float inSampleStep, Mat44Arg inCOM1, Vec3Arg inScale1, Mat44Arg inCOM2, Vec3Arg inScale2, Vec3Arg inFieldCOM, Mat44Arg inInvCOM2, const SubShapeID &inSubShapeID2, BodyID inBodyID, CollideShapeCollector &ioCollector, const ShapeFilter &inShapeFilter) :
+					mShape(inShape),
+					mField(inField),
+					mMaxSep(inMaxSep),
+					mSampleStep(inSampleStep),
+					mCOM1(inCOM1),
+					mScale1(inScale1),
+					mCOM2(inCOM2),
+					mScale2(inScale2),
+					mFieldCOM(inFieldCOM),
+					mInvCOM2(inInvCOM2),
+					mSubShapeID2(inSubShapeID2),
+					mBodyID(inBodyID),
+					mCollector(ioCollector),
+					mShapeFilter(inShapeFilter)
+				{
+				}
+
+				virtual bool ShouldAbort() const override
+				{
+					return mCollector.ShouldEarlyOut();
+				}
+
+				virtual void VisitTriangle(Vec3Arg inV1, Vec3Arg inV2, Vec3Arg inV3, uint8, const SubShapeID &inSubShapeID) override
+				{
+					if (!mShapeFilter.ShouldCollide(mShape, inSubShapeID))
+						return;
+					Vec3 w1 = mCOM1 * (mScale1 * inV1);
+					Vec3 w2 = mCOM1 * (mScale1 * inV2);
+					Vec3 w3 = mCOM1 * (mScale1 * inV3);
+					Vec3 f1 = sWorldToField(mCOM2, mScale2, mFieldCOM, w1, mInvCOM2);
+					Vec3 f2 = sWorldToField(mCOM2, mScale2, mFieldCOM, w2, mInvCOM2);
+					Vec3 f3 = sWorldToField(mCOM2, mScale2, mFieldCOM, w3, mInvCOM2);
+					sEmitSDFTriangleContacts(f1, f2, f3, inSubShapeID, mField, mMaxSep, mSampleStep, mCOM2, mScale2, mFieldCOM, mSubShapeID2, mBodyID, mCollector);
+				}
+
+				const Shape *mShape;
+				const SignedDistanceField *mField;
+				float mMaxSep;
+				float mSampleStep;
+				Mat44 mCOM1;
+				Vec3 mScale1;
+				Mat44 mCOM2;
+				Vec3 mScale2;
+				Vec3 mFieldCOM;
+				Mat44 mInvCOM2;
+				SubShapeID mSubShapeID2;
+				BodyID mBodyID;
+				CollideShapeCollector &mCollector;
+				const ShapeFilter &mShapeFilter;
+			};
+
+			MeshVisitor visitor(inShape1, field, maxSep, sampleStep, inCenterOfMassTransform1, inScale1, inCenterOfMassTransform2, inScale2, fieldCOM, invCOM2, inSubShapeIDCreator2.GetID(), bodyID, ioCollector, inShapeFilter);
+			static_cast<const MeshShape *>(inShape1)->CollideTriangles(inSubShapeIDCreator1, visitor);
+			return;
+		}
 
 		Shape::GetTrianglesContext ctx;
 		inShape1->GetTrianglesStart(ctx, queryBox, inCenterOfMassTransform1.GetTranslation(), inCenterOfMassTransform1.GetQuaternion(), inScale1);
@@ -486,30 +574,12 @@ namespace
 		{
 			for (int t = 0; t < numTriangles; ++t)
 			{
-				Vec3 f0 = sWorldToField(inCenterOfMassTransform2, inScale2, sdfShape->GetCenterOfMass(), Vec3(triangles[3 * t].x, triangles[3 * t].y, triangles[3 * t].z), invCOM2);
-				Vec3 f1 = sWorldToField(inCenterOfMassTransform2, inScale2, sdfShape->GetCenterOfMass(), Vec3(triangles[3 * t + 1].x, triangles[3 * t + 1].y, triangles[3 * t + 1].z), invCOM2);
-				Vec3 f2 = sWorldToField(inCenterOfMassTransform2, inScale2, sdfShape->GetCenterOfMass(), Vec3(triangles[3 * t + 2].x, triangles[3 * t + 2].y, triangles[3 * t + 2].z), invCOM2);
-				float maxEdge = std::max({ (f1 - f0).Length(), (f2 - f1).Length(), (f0 - f2).Length() });
-				int subdiv = int(std::ceil(maxEdge / sampleStep));
-				subdiv = Clamp(subdiv, 1, 12);
-				for (int i = 0; i <= subdiv; ++i)
-				{
-					for (int j = 0; j <= subdiv - i; ++j)
-					{
-						int k = subdiv - i - j;
-						Vec3 p = (f0 * float(i) + f1 * float(j) + f2 * float(k)) / float(subdiv);
-						float d = field->Sample(p);
-						if (d > maxSep)
-							continue;
-						Vec3 grad = field->SampleGradient(p);
-						Vec3 normalWorld = sFieldDirToWorld(inCenterOfMassTransform2, inScale2, grad); // from SDF toward shape1
-						Vec3 cp1 = sFieldToWorld(inCenterOfMassTransform2, inScale2, sdfShape->GetCenterOfMass(), p);
-						Vec3 cp2 = sFieldToWorld(inCenterOfMassTransform2, inScale2, sdfShape->GetCenterOfMass(), p - grad * d);
-						ioCollector.AddHit(CollideShapeResult(cp1, cp2, -normalWorld, -d, inSubShapeIDCreator1.GetID(), inSubShapeIDCreator2.GetID(), bodyID));
-						if (ioCollector.ShouldEarlyOut())
-							return;
-					}
-				}
+				Vec3 f0 = sWorldToField(inCenterOfMassTransform2, inScale2, fieldCOM, Vec3(triangles[3 * t].x, triangles[3 * t].y, triangles[3 * t].z), invCOM2);
+				Vec3 f1 = sWorldToField(inCenterOfMassTransform2, inScale2, fieldCOM, Vec3(triangles[3 * t + 1].x, triangles[3 * t + 1].y, triangles[3 * t + 1].z), invCOM2);
+				Vec3 f2 = sWorldToField(inCenterOfMassTransform2, inScale2, fieldCOM, Vec3(triangles[3 * t + 2].x, triangles[3 * t + 2].y, triangles[3 * t + 2].z), invCOM2);
+				sEmitSDFTriangleContacts(f0, f1, f2, inSubShapeIDCreator1.GetID(), field, maxSep, sampleStep, inCenterOfMassTransform2, inScale2, fieldCOM, inSubShapeIDCreator2.GetID(), bodyID, ioCollector);
+				if (ioCollector.ShouldEarlyOut())
+					return;
 			}
 		}
 	}

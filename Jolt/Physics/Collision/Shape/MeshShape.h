@@ -9,6 +9,7 @@
 #include <Jolt/Core/ByteBuffer.h>
 #include <Jolt/Geometry/Triangle.h>
 #include <Jolt/Geometry/IndexedTriangle.h>
+#include <Jolt/Physics/Collision/SortReverseAndStore.h>
 #ifdef JPH_DEBUG_RENDERER
 	#include <Jolt/Renderer/DebugRenderer.h>
 #endif // JPH_DEBUG_RENDERER
@@ -143,6 +144,23 @@ public:
 
 	// See Shape::GetTrianglesNext
 	virtual int						GetTrianglesNext(GetTrianglesContext &ioContext, int inMaxTrianglesRequested, Float3 *outTriangleVertices, const PhysicsMaterial **outMaterials = nullptr) const override;
+
+	/// Iterate all triangles of the mesh (no culling), invoking the visitor
+	/// with each triangle's local-space vertices and its exact sub shape ID
+	/// (as created from inSubShapeIDCreator, so per-triangle materials and
+	/// user data resolve through GetMaterial / GetTriangleUserData).
+	/// Used by the SDF shape dispatch to emit contacts with exact
+	/// per-triangle sub shape IDs instead of the whole-shape ID.
+	struct TriangleVisitor
+	{
+		virtual						~TriangleVisitor() = default;
+		virtual bool				ShouldAbort() const						{ return false; }
+		virtual bool				ShouldVisitNode(int inStackTop) const		{ return true; }
+		virtual int					VisitNodes(Vec4Arg inBoundsMinX, Vec4Arg inBoundsMinY, Vec4Arg inBoundsMinZ, Vec4Arg inBoundsMaxX, Vec4Arg inBoundsMaxY, Vec4Arg inBoundsMaxZ, UVec4 &ioProperties, int inStackTop)	{ UVec4 valid = UVec4::sOr(UVec4::sOr(Vec4::sLess(inBoundsMinX, inBoundsMaxX), Vec4::sLess(inBoundsMinY, inBoundsMaxY)), Vec4::sLess(inBoundsMinZ, inBoundsMaxZ)); return CountAndSortTrues(valid, ioProperties); }
+		virtual void				VisitTriangle(Vec3Arg inV1, Vec3Arg inV2, Vec3Arg inV3, uint8 inActiveEdges, const SubShapeID &inSubShapeID)	{ }
+	};
+
+	void							CollideTriangles(const SubShapeIDCreator &inSubShapeIDCreator, TriangleVisitor &ioVisitor) const;
 
 	// See Shape::GetSubmergedVolume
 	virtual void					GetSubmergedVolume(Mat44Arg inCenterOfMassTransform, Vec3Arg inScale, const Plane &inSurface, float &outTotalVolume, float &outSubmergedVolume, Vec3 &outCenterOfBuoyancy JPH_IF_DEBUG_RENDERER(, RVec3Arg inBaseOffset)) const override { JPH_ASSERT(false, "Not supported"); }

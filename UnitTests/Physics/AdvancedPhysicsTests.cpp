@@ -15,6 +15,7 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/PlaneShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/PhysicsMaterialSimple.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Body/BodyLockInterface.h>
 #include <Jolt/Physics/Body/MotionProperties.h>
@@ -1906,6 +1907,64 @@ TEST_SUITE("SDFShapeTests")
 		AllHitCollisionCollector<CollideShapeCollector> collector3;
 		CollisionDispatch::sCollideShapeVsShape(mesh, sdfShape, Vec3::sOne(), Vec3::sOne(), Mat44::sTranslation(Vec3(4, 0, 0)), Mat44::sIdentity(), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector3);
 		CHECK(collector3.mHits.empty());
+	}
+
+	TEST_CASE("TestMeshVsSDFPerTriangleMaterial")
+	{
+		RefConst<Shape> sdfShape = sMakeSDFSphereShape(); // unit sphere at origin
+		const float h = 0.5f;
+		Float3 c[8] = { Float3(-h,-h,-h), Float3(h,-h,-h), Float3(h,h,-h), Float3(-h,h,-h),
+		                Float3(-h,-h, h), Float3(h,-h, h), Float3(h,h, h), Float3(-h,h, h) };
+		Ref<PhysicsMaterial> matA = new PhysicsMaterialSimple("MatA", Color::sRed);
+		Ref<PhysicsMaterial> matB = new PhysicsMaterialSimple("MatB", Color::sGreen);
+		MeshShapeSettings meshSettings;
+		meshSettings.mMaterials = { matA, matB };
+		// Near face (x = +h) triangles are indices 2 {5,4,7} -> MatB and 3 {5,7,6} -> MatA.
+		meshSettings.mIndexedTriangles = {
+			{ 0, 1, 2, 0 }, { 0, 2, 3, 0 }, { 5, 4, 7, 1 }, { 5, 7, 6, 0 },
+			{ 4, 0, 3, 0 }, { 4, 3, 7, 0 }, { 1, 5, 6, 0 }, { 1, 6, 2, 0 },
+			{ 3, 2, 6, 0 }, { 3, 6, 7, 0 }, { 4, 5, 1, 0 }, { 4, 1, 0, 0 } };
+		meshSettings.mTriangleVertices = VertexList(c, c + 8);
+		meshSettings.SetEmbedded();
+		RefConst<Shape> mesh = meshSettings.Create().Get();
+		CHECK(mesh != nullptr);
+		if (mesh == nullptr)
+			return;
+		const MeshShape *meshShape = static_cast<const MeshShape *>(mesh.GetPtr());
+
+		CollideShapeSettings settings;
+		AllHitCollisionCollector<CollideShapeCollector> collector;
+		CollisionDispatch::sCollideShapeVsShape(mesh, sdfShape, Vec3::sOne(), Vec3::sOne(), Mat44::sTranslation(Vec3(1.05f, 0, 0)), Mat44::sIdentity(), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector);
+		CHECK(!collector.mHits.empty());
+		bool sawA = false;
+		bool sawB = false;
+		for (const CollideShapeResult &hit : collector.mHits)
+		{
+			const PhysicsMaterial *material = meshShape->GetMaterial(hit.mSubShapeID1);
+			if (material == matA.GetPtr())
+				sawA = true;
+			if (material == matB.GetPtr())
+				sawB = true;
+		}
+		CHECK(sawA);
+		CHECK(sawB);
+
+		// Reversed order: mesh is shape 2, its per-triangle IDs land in mSubShapeID2.
+		AllHitCollisionCollector<CollideShapeCollector> collector2;
+		CollisionDispatch::sCollideShapeVsShape(sdfShape, mesh, Vec3::sOne(), Vec3::sOne(), Mat44::sIdentity(), Mat44::sTranslation(Vec3(1.05f, 0, 0)), SubShapeIDCreator(), SubShapeIDCreator(), settings, collector2);
+		CHECK(!collector2.mHits.empty());
+		bool sawA2 = false;
+		bool sawB2 = false;
+		for (const CollideShapeResult &hit : collector2.mHits)
+		{
+			const PhysicsMaterial *material = meshShape->GetMaterial(hit.mSubShapeID2);
+			if (material == matA.GetPtr())
+				sawA2 = true;
+			if (material == matB.GetPtr())
+				sawB2 = true;
+		}
+		CHECK(sawA2);
+		CHECK(sawB2);
 	}
 
 	TEST_CASE("TestSDFVsSDF")
