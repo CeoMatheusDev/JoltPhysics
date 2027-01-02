@@ -314,7 +314,7 @@ cmake --build build --target AdvancedPhysicsBenchmark && ./build/AdvancedPhysics
 | PBD cloth 32×32 (3906 constraints, 10 iters) | 0.71–0.79 ms/step |
 | FEM box 10×10×10 NH (1331 verts, 6000 tets) | ≈2.3–3.1 ms/step |
 | FEM box 16×16×16 (24576 tets): sequential / parallel assembly | 11.5 / 10.0 ms/step (same run) |
-| FEM box corotational 10³: sequential / parallel | 11.1 / 8.2 ms/step (same run, ≈1.35x on 2 vCPUs) |
+| FEM box corotational 10³: sequential / parallel | 9.6 / 7.0 ms/step (same run, ≈1.35x on 2 vCPUs; warm-started polar decomposition since Phase 5.1, was 11.1 / 8.2) |
 | FEM box self-collision(0.05), 0 corrections | ≈3.2–3.6 ms/step (displacement gate; overhead ~0.3–0.6 vs NH, was ~4.0 pre-gate) |
 | SDF sphere build (cell 0.04) | 7.5 ms, 7,086,244 B grid |
 | SDF sample+gradient | ≈307 ns/query (200k queries) |
@@ -378,8 +378,21 @@ invariants (KE, avgRho, visit counts) so regressions are visible.
   pinned-vertex exclusion, FEM<->SDF spawn-overlap push-out);
   AdvancedStressTests (4: 10 s SPH, 5 s FEM, 10 s articulation chain,
   empty/degenerate/extreme-parameter robustness).
-- Full suite (Debug and Release): **871 test cases, all passing**
-  (Debug 1,087,997 / Release 1,094,733 assertions), no regressions in
+- Phase 5 (model fidelity & property validation): warm-started polar
+  decomposition parity (stress vs cold start <1e-3, strictly fewer Newton
+  iterations, stale-seed 120° rotation parity — `TestCorotationalWarmStart`);
+  exact spherical-joint external force/torque mapping vs finite-difference
+  point-Jacobian oracle (`TestSphericalExternalForceMapping`, fails ~10x on
+  the pre-5.2 final-frame approximation); DEM Cundall–Strack tangential
+  stick-slip (mu=0.5 sticks at the pole, mu<=0.05 slides off; oblique impact
+  <1e-3 momentum error, kinetic energy dissipates — 2 new tests);
+  `AdvancedRandomizedTests` (4 seeded sweeps: FEM volume/inversion
+  invariants across materials incl. corotational mode, 480-step stability of
+  random mixed-joint articulation chains, SPH momentum in zero-g, DEM
+  bounded energy); exact per-triangle sub shape IDs/materials for Mesh vs
+  SDF contacts (`TestMeshVsSDFPerTriangleMaterial`, both operand orders).
+- Full suite (Debug and Release): **880 test cases, all passing**
+  (Debug 1,094,919 / Release 1,097,224 assertions), no regressions in
   pre-existing tests.
 - Phase 2.5: `ParticleSystem`, `FEMBody`, `SignedDistanceField` and
   `ArticulatedSystem` are `SerializableObject` + `RefTarget` types with RTTI
@@ -391,6 +404,62 @@ invariants (KE, avgRho, visit counts) so regressions are visible.
   re-attached by the caller after load. Tests verify exact state round-trips and
   step-parity between original and restored systems.
 - Builds: Debug and Release, warnings-as-errors clean for new code.
+
+## Phase 5 — model fidelity & property validation
+
+Phase 5 closed the model-fidelity gaps left in the Phase-4 remaining-work
+list, each with a discriminating test verified to fail on the previous
+implementation:
+
+- **5.1 Warm-started polar decomposition** (`3a0b5d9`): corotational FEM
+  caches the previous substep's rotation per tet (`mWarmRot`, transient,
+  never serialized) and seeds the scaled-Newton iteration with
+  `X0 = F.sPartInverse(sym(R_prev^T F))`, SPD-gated (Sylvester) and accepted
+  only when near-orthogonal (`||X^T X - I||_F^2 < 1`), cold start otherwise.
+  The seed is intentionally *unscaled*: rescaling a near-orthogonal seed by
+  gamma destroys it (measured regression 11.07 -> 16.38 ms/step sequential,
+  reverted). Any SPD seed yields the exact polar factor, so a stale seed
+  costs iterations only, never correctness. Release benchmark:
+  corotational 11.07 -> 9.62 ms/step sequential, 8.22 -> 6.97 parallel
+  (~13-15%); Neo-Hookean unchanged.
+- **5.2 Exact spherical external force/torque mapping** (`5102d69`):
+  `AddExternalForce`/`AddExternalTorque` previously used the final child
+  frame for every DOF (exact only for single-axis revolute). They now use
+  the per-sub-axis frames from `ComputeDOFWorldFK` (`tau = axis.F`
+  prismatic, `tau = (axis x (p - joint)).F` rotational, `tau = axis.T`
+  torque on rotational DOFs), gated to descendants-or-self with out-of-range
+  link indices ignored. The oracle test integrates one tiny step and
+  compares against `M^-1 J^T F` from the finite-difference point Jacobian
+  and `ComputeMassMatrix`; the old code errs ~10x on spherical sub-axes.
+- **5.3 DEM tangential stick-slip** (`0524f97`): Hertz normal contact plus
+  Cundall-Strack tangential springs with tangent-plane transport of the
+  accumulated tangential displacement, `kt = (2/3) kn`, normal-scaled
+  damping, and a Coulomb clamp `|Ft| <= mu Fn` that rescales the stored
+  history consistently. Pair history lives in an open-addressing table
+  (key `(min<<32)|max`, load-gated growth, stale slots swept each step) and
+  is transient state, never serialized. Contact enumeration `(i<j)` runs
+  parallel by chunks with a deterministic merge; the force scatter is
+  equal-and-opposite (pinned partners skipped). Tests: a particle dropped
+  onto a fixed sphere at mu=0.5 sticks near the pole while mu=0.05/0 slide
+  off; an oblique two-particle impact conserves momentum to <1e-3 and
+  dissipates kinetic energy.
+- **5.4 Seeded randomized property sweeps** (`3613731`):
+  `AdvancedRandomizedTests` drives all four advanced systems with a local
+  deterministic LCG (no `<random>` engine dependence): FEM volume-ratio /
+  inversion-frequency invariants across random materials and both stress
+  modes; 480-step finite-state and energy-boundedness checks on random
+  mixed-joint articulation chains; SPH total-momentum conservation in zero
+  gravity; DEM kinetic-energy boundedness over random particle clouds.
+- **5.5 Exact Mesh-vs-SDF per-triangle IDs** (`c62dcf7`): the triangle-soup
+  handler now shares one emission helper; when the partner is a `MeshShape`
+  it walks the mesh tree through the new public `MeshShape::CollideTriangles`
+  visitor (local vertices + exact per-triangle `SubShapeID`, per-triangle
+  shape-filter checks), so contacts resolve per-triangle materials via
+  `MeshShape::GetMaterial` in both operand orders. Other triangle-soup
+  partners (HeightField, SoftBody, Plane) keep the whole-shape ID. The
+  known approximations in the old remaining-work list (DEM tangential
+  surrogate, spherical force mapping, SDF mesh materials) are thereby
+  closed; randomized sweeps (5.4) also landed.
 
 ## Files
 
@@ -415,18 +484,17 @@ Modified: `Jolt/Jolt.cmake` (source list), `UnitTests/UnitTests.cmake`,
    emulated-device kernels (Phase 4.1) define the flat-buffer algorithms and
    parity tolerances; embedded GLSL references still need compilation against
    a real device/toolchain. Only when GPU hardware is available to measure —
-   no GPU support is claimed today.
-2. FEM warm-started polar decomposition (reuse previous substep's R per tet)
-   to cut the corotational ~4.5x overhead further; parallel assembly plus
-   scalar single-pass det/inverse already landed (Phase 4.2).
-3. SPH cell-major particle permutation for cache locality (known to break
+   no GPU support is claimed today (the development sandbox has no GPU
+   device, compiler toolchain, or Vulkan ICD; `IsGPUActive()` stays false
+   for the CPU and emulated-device backends).
+2. SPH cell-major particle permutation for cache locality (known to break
    index stability; needs an index-remapping layer at the API boundary).
-4. Hierarchical/octree SDF storage for very large worlds (narrow-band block
+3. Hierarchical/octree SDF storage for very large worlds (narrow-band block
    storage shipped in Phase 3.2 covers the common case).
-5. Model-fidelity items: DEM tangential response is a viscous surrogate
-   (no true static-friction stick state); articulation spherical-joint
-   external-force mapping is approximate; SDF triangle-handler per-triangle
-   materials are approximated on Mesh partners.
-6. Broader property/fuzz testing (randomized mesh/parameter sweeps); the
-   Phase 4.5 stress tests cover empty/degenerate/extreme cases but not
-   randomized sweeps.
+4. Broader still: long-horizon (minute-scale) soak tests and cross-checks
+   against published DEM/SPH reference data where available.
+
+Closed in Phase 5: FEM warm-started polar decomposition (5.1), exact
+spherical-joint external force/torque mapping (5.2), DEM tangential
+stick-slip with Coulomb clamp (5.3), seeded randomized property sweeps
+(5.4), and exact per-triangle materials for Mesh vs SDF contacts (5.5).
